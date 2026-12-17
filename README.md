@@ -4,7 +4,7 @@
 ![Status](https://img.shields.io/badge/Status-Em%20Produção-22c55e?style=flat)
 ![Automação](https://img.shields.io/badge/Foco-RPA%20%2F%20DOU%20ANVISA-1F4E78?style=flat)
 
-Automação em Python desenvolvida para processar semanalmente as Resoluções-RE do **Diário Oficial da União (DOU)** referentes a produtos fumígenos (GGTAB/ANVISA), atualizando automaticamente os documentos oficiais em **Word (`.docx`)**, exportando **PDFs limpos prontos para publicação (`.pdf`)** e mantendo uma **planilha única de monitoramento de prazos de caducidade (`.xlsx`)**.
+Automação em Python desenvolvida para processar semanalmente as Resoluções-RE do **Diário Oficial da União (DOU)** referentes a produtos fumígenos (GGTAB/ANVISA), atualizando automaticamente os documentos oficiais em **Word (`.docx`)**, realizando **auditoria e saneamento assistido da base**, exportando **PDFs limpos prontos para publicação (`.pdf`)** e mantendo uma **planilha única de monitoramento de prazos de caducidade (`.xlsx`)**.
 
 ---
 
@@ -18,20 +18,22 @@ Automação em Python desenvolvida para processar semanalmente as Resoluções-R
 * **Alertas de Retificação e Sinalização de Indeferimentos:**
   * Extrai e exibe no terminal todos os pares **`Onde se lê:` / `Leia-se:`** dos blocos de **RETIFICAÇÃO** da GGTAB para conferência manual rápida (ex.: ajustes de embalagem ou correções de nº de processo).
   * Sinaliza no resumo do terminal os **indeferimentos** da edição (sem alterar o Word automaticamente, respeitando eventuais recursos administrativos com efeito suspensivo).
-* **Atualização fiel dos documentos Word (`.docx`) + Auditoria de CNPJs:**
+* **Auditoria e Saneamento Assistido do Word Base (CNPJs e Duplicatas):**
+  * **Padronização assistida de CNPJs (`XX.XXX.XXX/XXXX-XX`):** identifica CNPJs com 14 dígitos válidos fora da máscara oficial e pergunta no terminal se deseja padronizá-los automaticamente, preservando fonte, tamanho e negrito originais no Word e no PDF. CNPJs realmente inválidos (quantidade incorreta de dígitos ou falha no dígito verificador módulo 11) não são alterados e seguem para o checklist manual.
+  * **Exclusão assistida de empresas duplicadas:** detecta blocos duplicados com o **mesmo CNPJ**, **mesmos produtos (processos)** e **mesmo endereço** (normalizando abreviações como `R`/`RUA`, acentos e CEP). Ao confirmar (`S`), remove o bloco repetido do corpo, exclui a entrada correspondente no índice (`EMPRESAS`) preservando a estrutura XML do campo `TOC` e **renumera todo o índice sequencialmente** (`1.`, `2.`, ..., `N.`) sem deixar falhas visuais no PDF. Caso o mesmo CNPJ apareça com produtos ou endereços divergentes, o script não remove e sinaliza para revisão manual.
+* **Atualização fiel dos documentos Word (`.docx`):**
   * Edita os documentos base preservando 100% do layout oficial (brasão, margens, rodapé, numeração de páginas, índice de empresas, decisões judiciais e recursos).
   * Clona o XML exato das linhas existentes para inserir novas marcas em **ordem alfabética** com a mesma fonte, bordas e numeração automática.
   * Padroniza a data no cabeçalho `(ATUALIZADA EM DD DE MÊS DE AAAA)` em **Calibri 9pt Negrito** nos dois documentos.
   * Separa automaticamente **Cigarros** (`cigarro com filtro`, `sem filtro`, `kretek`) de **Charutos e Diversos** (`charuto`, `cigarro de palha`, `fumo desfiado`, `fumo para narguilé`, etc.), extraindo medidas de charuto (ex.: `127 x 63`) para a coluna `TAMANHO`.
-  * **Auditoria preventiva de CNPJs:** valida dígitos verificadores (módulo 11), formatação da barra e duplicidades no `.docx` base, exibindo alertas no checklist final.
-  * **Mapeamento exato de empresas:** associa cada tabela ao parágrafo imediatamente anterior ao `CNPJ:`, garantindo precisão mesmo para empresas sem sufixos societários (`LTDA`, `ME`, `EPP`).
+  * **Mapeamento exato de empresas:** associa cada tabela ao parágrafo não-vazio imediatamente anterior ao `CNPJ:`, garantindo precisão mesmo para empresas sem sufixos societários (`LTDA`, `ME`, `EPP`).
 * **Preservação interna vs. PDF limpo para publicação:**
   * Mantém eventuais destaques amarelos de controle interno no arquivo **`.docx`**.
   * Gera o **`.pdf`** a partir de uma cópia temporária com **100% das marcações amarelas removidas** via XML (incluindo destaques dentro de hiperlinks no índice de empresas).
 * **Remoção assistida de caducidades vencidas (> 30 dias):**
   * Detecta automaticamente produtos cujo prazo de 30 dias de recolhimento já expirou e pergunta no terminal se você deseja removê-los do Word, refletindo a atualização no PDF limpo e na planilha Excel.
 * **Verificação inteligente de atualização e arquivamento de PDFs:**
-  * Se o Word já estiver atualizado na data de hoje e sem pendências, não gera um `.docx` duplicado e pergunta se você deseja gerar apenas o PDF limpo.
+  * Se o Word já estiver atualizado na data de hoje, sem correções aplicadas e sem pendências do DOU, não gera um `.docx` duplicado e pergunta se você deseja gerar apenas o PDF limpo.
   * Ao final, oferece mover os PDFs já lidos para **`arquivos_dou/processados/`**, evitando releituras lentas nas semanas seguintes.
 * **Planilha única contínua de caducidades (`Controle_Produtos_Para_Cancelamento.xlsx`):**
   * Mantém e atualiza sempre o **mesmo arquivo Excel** (sem proliferar versões).
@@ -41,13 +43,15 @@ Automação em Python desenvolvida para processar semanalmente as Resoluções-R
 
 ## Regras de Negócio Aplicadas
 
-| Código / Tipo no DOU | Ação no Word / Terminal | Observação |
+| Código / Evento | Ação no Word / Terminal | Observação |
 | :--- | :--- | :--- |
 | **6001 / 6071** (Deferimento de Registro) | Insere nova linha na tabela da empresa (ordem alfabética) | Se a empresa ainda não existir no Word, exibe alerta no checklist manual (o DOU não informa endereço/CEP). |
 | **6012** (Cancelamento por Caducidade) | Mantém a marca e adiciona o texto oficial de recolhimento em **30 dias** (`Data do DOU + 30d`) | Monitorada automaticamente no radar do terminal e no Excel; após vencer, entra na **remoção assistida**. |
 | **6011** (Cancelamento Definitivo ANVISA) | Remove a linha do produto da tabela | Se a empresa ficar sem marcas, alerta no checklist manual para remoção do bloco e do índice. |
 | **Indeferimentos** (RE de Indeferimento) | Apenas sinalização informativa no terminal | Não altera o Word automaticamente devido à possibilidade de recurso com efeito suspensivo. |
 | **Retificações** (`Onde se lê` / `Leia-se`) | Exibe alerta comparativo no terminal | Facilita conferência manual de ajustes de embalagem ou número de processo. |
+| **CNPJ fora do padrão** (no `.docx` base) | Pergunta (`S/N`) se deseja formatar para `XX.XXX.XXX/XXXX-XX` | Aplica apenas em CNPJs com 14 dígitos válidos (módulo 11); inválidos vão para o checklist manual. |
+| **Empresa duplicada** (no `.docx` base) | Pergunta (`S/N`) se deseja excluir o bloco repetido e renumerar o índice | Só oferece exclusão automática quando **CNPJ, produtos e endereço** coincidem integralmente. |
 | **6003 / 6072** (Deferimento de Renovação) | Ignorados | Produtos já constam nas listas oficiais. |
 
 ---
