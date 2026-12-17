@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 import pdfplumber
 import pytesseract
 from docx import Document
+from docx.enum.text import WD_COLOR_INDEX
 from docx.shared import Pt, RGBColor
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
@@ -435,11 +436,73 @@ def analisar_pdfs_dou():
 
 
 # ==============================================================================
-# 2. FORMATAÇÃO DO WORD, CORREÇÃO DE CNPJs, DUPLICATAS E EXPORTAÇÃO DE PDF LIMPO
+# 2. DESTAQUES AMARELOS (APENAS WORD), CORREÇÃO DE CNPJs, DUPLICATAS E PDF LIMPO
 # ==============================================================================
 
+def aplicar_highlight_amarelo_no_elemento(elemento_xml):
+    """
+    Aplica marcação amarela (<w:highlight w:val="yellow"/>) em todos os runs de texto
+    dentro de um elemento XML (parágrafo, linha de tabela, célula ou entrada do índice),
+    ignorando runs de controle de campo (fldChar / instrText).
+    """
+    if elemento_xml is None or elemento_xml.getparent() is None:
+        return 0
+    aplicados = 0
+    runs = [elemento_xml] if elemento_xml.tag == qn('w:r') else elemento_xml.xpath('.//*[local-name()="r"]')
+    for r in runs:
+        tem_conteudo = bool(r.xpath('./*[local-name()="t" or local-name()="tab"]'))
+        tem_controle = bool(r.xpath('./*[local-name()="fldChar" or local-name()="instrText"]'))
+        if not tem_conteudo or tem_controle:
+            continue
+        rpr = r.get_or_add_rPr()
+        rpr.highlight_val = WD_COLOR_INDEX.YELLOW
+        aplicados += 1
+    return aplicados
+
+
+def destacar_empresa_no_indice(doc, bookmarks_empresa, nome_empresa):
+    """Destaca em amarelo a entrada da empresa dentro do índice EMPRESAS (TOC)"""
+    body = doc.element.body
+    children = list(body.iterchildren())
+    toc_i = toc_f = None
+    for idx, ch in enumerate(children):
+        flds = [f.get(qn('w:fldCharType')) for f in ch.xpath('.//*[local-name()="fldChar"]')]
+        if 'begin' in flds and toc_i is None:
+            instr = "".join(t.text or "" for t in ch.xpath('.//*[local-name()="instrText"]'))
+            if 'TOC' in instr.upper():
+                toc_i = idx
+        elif 'end' in flds and toc_i is not None:
+            toc_f = idx
+            break
+    if toc_i is None or toc_f is None:
+        return 0
+
+    toc_paragrafos = children[toc_i:toc_f]
+    anchors_alvo = set(bookmarks_empresa or [])
+    p_alvo = None
+
+    for p_el in toc_paragrafos:
+        hlinks = p_el.xpath('.//*[local-name()="hyperlink"]')
+        anchors_p = {h.get(qn('w:anchor')) for h in hlinks if h.get(qn('w:anchor'))}
+        if anchors_alvo and anchors_alvo.intersection(anchors_p):
+            p_alvo = p_el
+            break
+
+    if p_alvo is None and nome_empresa:
+        nome_norm = nome_empresa.upper()
+        for p_el in toc_paragrafos:
+            txt_p = "".join(t.text or "" for t in p_el.xpath('.//*[local-name()="t"]')).upper()
+            if nome_norm in txt_p:
+                p_alvo = p_el
+                break
+
+    if p_alvo is not None:
+        return aplicar_highlight_amarelo_no_elemento(p_alvo)
+    return 0
+
+
 def remover_marcacoes_amarelas_xml(doc):
-    """Remove 100% dos destaques amarelos no XML (incluindo hiperlinks do índice)"""
+    """Remove 100% dos destaques amarelos no XML (corpo, tabelas, índice, cabeçalhos e rodapés)"""
     total = 0
     raizes = [doc.element]
     for sec in doc.sections:
@@ -464,7 +527,7 @@ def remover_marcacoes_amarelas_xml(doc):
 
 
 def gerar_pdf_sem_amarelo(caminho_docx_origem, caminho_pdf_destino):
-    """Gera o PDF limpo a partir de uma cópia temporária sem marcações amarelas"""
+    """Gera o PDF oficial 100% limpo a partir de uma cópia temporária sem nenhum destaque amarelo"""
     doc_limpo = Document(caminho_docx_origem)
     qtd_limpas = remover_marcacoes_amarelas_xml(doc_limpo)
 
@@ -514,9 +577,13 @@ def cabecalho_ja_padronizado_e_atualizado(doc, data_hoje):
 
 
 def atualizar_cabecalho_data(doc, data_hoje):
-    """Atualiza '(ATUALIZADA EM DD DE MÊS DE AAAA)' mantendo Calibri 9pt Negrito"""
+    """
+    Atualiza '(ATUALIZADA EM DD DE MÊS DE AAAA)' mantendo Calibri 9pt Negrito
+    e retorna os elementos XML dos parágrafos atualizados para destaque no Word.
+    """
     nova_data_txt = f"(ATUALIZADA EM {data_hoje.day:02d} DE {MESES_EXTENSO[data_hoje.month]} DE {data_hoje.year})"
     padrao = re.compile(r'\(ATUALIZADA EM \d{1,2} DE [A-ZÇ]+ DE \d{4}\)', re.IGNORECASE)
+    atualizados = []
 
     for section in doc.sections:
         for header in (section.header, section.first_page_header):
@@ -529,6 +596,8 @@ def atualizar_cabecalho_data(doc, data_hoje):
                         p._p.remove(r._r)
                     novo_run = p.add_run(novo_texto)
                     _aplicar_fonte_padrao_cabecalho(novo_run)
+                    atualizados.append(p._p)
+    return atualizados
 
 
 def substituir_cnpj_no_paragrafo(paragrafo, cnpj_formatado):
@@ -576,7 +645,6 @@ def mapear_blocos_empresas(doc):
         cnpj_bruto = m.group(1).strip()
         cnpj_limpo = limpar_numeros(cnpj_bruto)
 
-        # Parágrafo não-vazio imediatamente anterior ao CNPJ = nome da empresa
         titulo_idx = None
         for k in range(idx - 1, -1, -1):
             if children[k] in paragrafos_obj and paragrafos_obj[children[k]].text.strip():
@@ -593,7 +661,6 @@ def mapear_blocos_empresas(doc):
             if b.get(qn('w:name'))
         ]
 
-        # Coleta linhas de endereço até a tabela da empresa
         tabela_idx = None
         linhas_endereco = []
         for k in range(idx + 1, len(children)):
@@ -620,7 +687,6 @@ def mapear_blocos_empresas(doc):
             if pl:
                 processos.add(pl)
 
-        # Inclui parágrafos vazios logo após a tabela (espaçadores daquela empresa)
         fim_idx = tabela_idx
         for k in range(tabela_idx + 1, len(children)):
             ch = children[k]
@@ -631,6 +697,7 @@ def mapear_blocos_empresas(doc):
 
         blocos.append({
             "empresa": nome_empresa,
+            "paragrafo_titulo": p_titulo,
             "cnpj_bruto": cnpj_bruto,
             "cnpj_limpo": cnpj_limpo,
             "paragrafo_cnpj": p_cnpj,
@@ -652,12 +719,10 @@ def remover_bloco_e_atualizar_indice(doc, bloco):
     """
     body = doc.element.body
 
-    # 1. Remove os elementos do corpo da empresa (título, CNPJ, endereço, tabela e espaçadores)
     for el in bloco["elementos_bloco"]:
         if el.getparent() is not None:
             el.getparent().remove(el)
 
-    # 2. Localiza o índice TOC entre fldChar begin e fldChar end
     def localizar_limites_toc():
         ch_list = list(body.iterchildren())
         ini = fim = None
@@ -679,7 +744,6 @@ def remover_bloco_e_atualizar_indice(doc, bloco):
     toc_paragrafos = children[toc_i:toc_f]
     anchors_alvo = set(bloco["bookmarks"])
 
-    # Encontra o parágrafo correspondente no índice (primeiro por bookmark _Toc, depois por nome)
     p_remover = None
     for p_el in toc_paragrafos:
         hlinks = p_el.xpath('.//*[local-name()="hyperlink"]')
@@ -697,7 +761,6 @@ def remover_bloco_e_atualizar_indice(doc, bloco):
                 break
 
     if p_remover is not None:
-        # Se for o 1º item do TOC (contém begin + instrText + separate), transfere para o 2º item
         if p_remover == toc_paragrafos[0] and len(toc_paragrafos) > 1:
             prox_p = toc_paragrafos[1]
             runs_campo = []
@@ -713,7 +776,6 @@ def remover_bloco_e_atualizar_indice(doc, bloco):
 
         p_remover.getparent().remove(p_remover)
 
-    # 3. Renumera sequencialmente todos os itens restantes do índice (1., 2., ..., N.)
     children_atual, toc_i, toc_f = localizar_limites_toc()
     if toc_i is not None and toc_f is not None:
         num = 1
@@ -735,13 +797,14 @@ def auditar_e_corrigir_base_word(doc, tipo_lista):
     """
     Audita o .docx base e oferece correções assistidas (S/N) antes de gerar Word e PDF:
     1. Formatação de CNPJ (XX.XXX.XXX/XXXX-XX) para CNPJs com 14 dígitos válidos.
-    2. Exclusão de empresas duplicadas (somente quando CNPJ, produtos e endereço coincidem),
-       ajustando o corpo e renumerando o índice EMPRESAS perfeitamente.
-    Retorna: (mapa_tabelas, mapa_empresa_tabela, houve_correcao, alertas_manuais)
+    2. Exclusão de empresas duplicadas (somente quando CNPJ, produtos e endereço coincidem).
+    Retorna também os elementos alterados para marcação amarela exclusiva no Word.
     """
     blocos = mapear_blocos_empresas(doc)
     houve_correcao = False
     alertas_manuais = []
+    elementos_destaque = []
+    empresas_destaque_indice = []
 
     cnpjs_para_formatar = []
     cnpjs_invalidos = []
@@ -752,7 +815,6 @@ def auditar_e_corrigir_base_word(doc, tipo_lista):
         elif not PADRAO_CNPJ_OFICIAL.match(b["cnpj_bruto"]):
             cnpjs_para_formatar.append(b)
 
-    # 1. Alerta de CNPJs realmente inválidos (não altera automaticamente)
     if cnpjs_invalidos:
         print(f"  [!] CNPJ(s) INVÁLIDO(s) no .docx base (conferir manualmente):")
         for b in cnpjs_invalidos:
@@ -760,7 +822,6 @@ def auditar_e_corrigir_base_word(doc, tipo_lista):
             print(f"      • {msg}")
             alertas_manuais.append(f"[{tipo_lista}] {msg}")
 
-    # 2. Padronização assistida de CNPJs com formatação incorreta
     if cnpjs_para_formatar:
         print(f"\n  [!] AUDITORIA DE CNPJ — {len(cnpjs_para_formatar)} CNPJ(s) com formatação incorreta em {tipo_lista}:")
         for b in cnpjs_para_formatar:
@@ -773,6 +834,8 @@ def auditar_e_corrigir_base_word(doc, tipo_lista):
                 novo = formatar_cnpj(b["cnpj_limpo"])
                 if substituir_cnpj_no_paragrafo(b["paragrafo_cnpj"], novo):
                     b["cnpj_bruto"] = novo
+                    elementos_destaque.append(b["paragrafo_cnpj"]._p)
+                    empresas_destaque_indice.append((tuple(b["bookmarks"]), b["empresa"]))
                     corrigidos += 1
             if corrigidos > 0:
                 houve_correcao = True
@@ -784,7 +847,6 @@ def auditar_e_corrigir_base_word(doc, tipo_lista):
                     f"[{tipo_lista}] CNPJ fora do padrão: '{b['cnpj_bruto']}' — Empresa: {b['empresa']}"
                 )
 
-    # 3. Detecção e exclusão assistida de empresas duplicadas (mesmo CNPJ + mesmos produtos + mesmo endereço)
     por_cnpj = {}
     for b in blocos:
         if b["cnpj_limpo"]:
@@ -840,24 +902,27 @@ def auditar_e_corrigir_base_word(doc, tipo_lista):
 
     # Remapeia o documento atualizado após eventuais remoções
     blocos_finais = mapear_blocos_empresas(doc)
-    mapa_tabelas = {}
-    mapa_empresa_tabela = {}
+    mapa_blocos_cnpj = {}
+    mapa_blocos_tbl = {}
     for b in blocos_finais:
-        mapa_empresa_tabela[b["tabela"]._tbl] = b["empresa"]
-        if b["cnpj_limpo"] not in mapa_tabelas:
-            mapa_tabelas[b["cnpj_limpo"]] = b["tabela"]
+        mapa_blocos_tbl[b["tabela"]._tbl] = b
+        if b["cnpj_limpo"] not in mapa_blocos_cnpj:
+            mapa_blocos_cnpj[b["cnpj_limpo"]] = b
 
-    return mapa_tabelas, mapa_empresa_tabela, houve_correcao, alertas_manuais
+    return mapa_blocos_cnpj, mapa_blocos_tbl, houve_correcao, alertas_manuais, elementos_destaque, empresas_destaque_indice
 
 
 def inserir_linha_formatada(tabela, marca_texto, processo, tamanho=None):
-    """Clona a formatação da última linha da tabela e insere o novo produto em ordem alfabética"""
+    """
+    Clona a formatação da última linha da tabela e insere o novo produto em ordem alfabética.
+    Retorna (ok, mensagem, tr_inserida).
+    """
     proc_limpo = limpar_numeros(processo)
     for row in tabela.rows[1:]:
         if not row.cells:
             continue
         if proc_limpo and proc_limpo == limpar_numeros(row.cells[-1].text):
-            return False, "Já constava na lista"
+            return False, "Já constava na lista", None
 
     tr_modelo = copy.deepcopy(tabela.rows[-1]._tr)
 
@@ -896,11 +961,14 @@ def inserir_linha_formatada(tabela, marca_texto, processo, tamanho=None):
     else:
         set_cell_text(nova_row.cells[-1], processo)
 
-    return True, "Inserido"
+    return True, "Inserido", nova_row._tr
 
 
 def aplicar_caducidade(tabela, cad):
-    """Insere o texto padrão de caducidade (+30 dias de recolhimento) na célula da marca"""
+    """
+    Insere o texto padrão de caducidade (+30 dias de recolhimento) na célula da marca.
+    Retorna (ok, mensagem, lista_paragrafos_adicionados).
+    """
     proc_limpo = limpar_numeros(cad["processo"])
     dt_dou = datetime.strptime(cad["data_dou"], "%d/%m/%Y")
     dt_recolhimento = (dt_dou + timedelta(days=30)).strftime("%d/%m/%Y")
@@ -916,14 +984,14 @@ def aplicar_caducidade(tabela, cad):
             continue
         if proc_limpo and proc_limpo == limpar_numeros(row.cells[-1].text):
             if "Cancelado por caducidade" in row.cells[0].text:
-                return False, f"Aviso já constava (recolhimento até {dt_recolhimento})"
+                return False, f"Aviso já constava (recolhimento até {dt_recolhimento})", []
             p1 = row.cells[0].add_paragraph(aviso_1)
             p2 = row.cells[0].add_paragraph(aviso_2)
             p1.style = row.cells[0].paragraphs[0].style
             p2.style = row.cells[0].paragraphs[0].style
-            return True, f"Aviso inserido (recolhimento até {dt_recolhimento})"
+            return True, f"Aviso inserido (recolhimento até {dt_recolhimento})", [p1._p, p2._p]
 
-    return False, "Processo não encontrado na tabela"
+    return False, "Processo não encontrado na tabela", []
 
 
 def remover_cancelamento_definitivo(tabela, canc):
@@ -942,14 +1010,15 @@ def remover_cancelamento_definitivo(tabela, canc):
     return False, "Já havia sido removido"
 
 
-def remover_caducidades_vencidas_assistido(doc, mapa_empresa_tabela, tipo_lista, data_hoje):
+def remover_caducidades_vencidas_assistido(doc, mapa_blocos_tbl, tipo_lista, data_hoje):
     """
     Detecta produtos cujo prazo de 30 dias de caducidade já expirou e pergunta ao usuário
     se deseja removê-los automaticamente do Word.
     """
     alvos = []
     for tabela in doc.tables:
-        empresa = mapa_empresa_tabela.get(tabela._tbl, "EMPRESA NÃO IDENTIFICADA")
+        bloco = mapa_blocos_tbl.get(tabela._tbl)
+        empresa = bloco["empresa"] if bloco else "EMPRESA NÃO IDENTIFICADA"
         for row in tabela.rows[1:]:
             if not row.cells:
                 continue
@@ -961,6 +1030,7 @@ def remover_caducidades_vencidas_assistido(doc, mapa_empresa_tabela, tipo_lista,
                     dias_rest = (dt_limite.date() - data_hoje.date()).days
                     if dias_rest < 0:
                         alvos.append({
+                            "bloco": bloco,
                             "tabela": tabela,
                             "row": row,
                             "empresa": empresa,
@@ -971,7 +1041,7 @@ def remover_caducidades_vencidas_assistido(doc, mapa_empresa_tabela, tipo_lista,
                         })
 
     if not alvos:
-        return 0, []
+        return 0, [], [], []
 
     print(f"\n  [!] CADUCIDADES VENCIDAS (> 30 DIAS) DETECTADAS EM {tipo_lista}:")
     for item in alvos:
@@ -980,23 +1050,28 @@ def remover_caducidades_vencidas_assistido(doc, mapa_empresa_tabela, tipo_lista,
     resp = input(f"  [?] Deseja remover esses {len(alvos)} produto(s) vencido(s) do Word agora? (S/N): ").strip().upper()
     if resp not in ("S", "SIM"):
         print("  [i] Produtos vencidos mantidos no Word (permanecem em vermelho no Excel).")
-        return 0, []
+        return 0, [], [], []
 
     removidos = 0
     alertas_vazia = []
+    titulos_destaque = []
+    empresas_destaque = []
     for item in alvos:
         tr = item["row"]._tr
         parent = tr.getparent()
         if parent is not None:
             parent.remove(tr)
             removidos += 1
+            if item["bloco"]:
+                titulos_destaque.append(item["bloco"]["paragrafo_titulo"]._p)
+                empresas_destaque.append((tuple(item["bloco"]["bookmarks"]), item["bloco"]["empresa"]))
             restantes = len(item["tabela"].rows) - 1
             if restantes == 0:
                 alertas_vazia.append(
                     f"[{tipo_lista}] {item['empresa']} ficou SEM MARCAS após remoção de caducidade vencida — remover bloco e índice!"
                 )
     print(f"  [✔] {removidos} produto(s) vencido(s) removido(s) automaticamente do Word.")
-    return removidos, alertas_vazia
+    return removidos, alertas_vazia, titulos_destaque, empresas_destaque
 
 
 # ==============================================================================
@@ -1031,11 +1106,12 @@ def classificar_tipo_produto(marca_texto):
     return "Outros Fumígenos"
 
 
-def coletar_produtos_para_cancelamento(doc, mapa_empresa_tabela, data_hoje):
+def coletar_produtos_para_cancelamento(doc, mapa_blocos_tbl, data_hoje):
     """Varre o Word e coleta todos os produtos em prazo de 30 dias de caducidade"""
     pendentes = []
     for tabela in doc.tables:
-        empresa_atual = mapa_empresa_tabela.get(tabela._tbl, "EMPRESA NÃO IDENTIFICADA")
+        bloco = mapa_blocos_tbl.get(tabela._tbl)
+        empresa_atual = bloco["empresa"] if bloco else "EMPRESA NÃO IDENTIFICADA"
         for row in tabela.rows[1:]:
             if not row.cells:
                 continue
@@ -1273,43 +1349,52 @@ def processar_documento(caminho_docx, tipo_lista, registros, caducidades, cancel
     doc = Document(caminho_docx)
 
     # Auditoria + correção assistida de CNPJs fora do padrão e empresas duplicadas
-    mapa_tabelas, mapa_empresa_tabela, houve_correcao_base, acoes_manuais = auditar_e_corrigir_base_word(doc, tipo_lista)
+    (
+        mapa_blocos_cnpj,
+        mapa_blocos_tbl,
+        houve_correcao_base,
+        acoes_manuais,
+        elementos_destaque,
+        empresas_destaque_indice
+    ) = auditar_e_corrigir_base_word(doc, tipo_lista)
 
     # Verifica se há novidades reais do DOU ainda não aplicadas neste Word
     novos_pendentes = []
     for reg in registros:
         cnpj_limpo = limpar_numeros(reg["cnpj"])
-        if cnpj_limpo in mapa_tabelas:
+        if cnpj_limpo in mapa_blocos_cnpj:
+            tab = mapa_blocos_cnpj[cnpj_limpo]["tabela"]
             proc_limpo = limpar_numeros(reg["processo"])
-            ja_existe = any(
-                r.cells and proc_limpo == limpar_numeros(r.cells[-1].text)
-                for r in mapa_tabelas[cnpj_limpo].rows[1:]
-            )
+            ja_existe = any(r.cells and proc_limpo == limpar_numeros(r.cells[-1].text) for r in tab.rows[1:])
             if not ja_existe:
                 novos_pendentes.append(reg)
 
     cads_pendentes = []
     for cad in caducidades:
         cnpj_limpo = limpar_numeros(cad["cnpj"])
-        if cnpj_limpo in mapa_tabelas:
+        if cnpj_limpo in mapa_blocos_cnpj:
+            tab = mapa_blocos_cnpj[cnpj_limpo]["tabela"]
             proc_limpo = limpar_numeros(cad["processo"])
-            for r in mapa_tabelas[cnpj_limpo].rows[1:]:
+            for r in tab.rows[1:]:
                 if r.cells and proc_limpo == limpar_numeros(r.cells[-1].text) and "Cancelado por caducidade" not in r.cells[0].text:
                     cads_pendentes.append(cad)
 
     cancs_pendentes = []
     for canc in cancelamentos:
         cnpj_limpo = limpar_numeros(canc["cnpj"])
-        if cnpj_limpo in mapa_tabelas:
+        if cnpj_limpo in mapa_blocos_cnpj:
+            tab = mapa_blocos_cnpj[cnpj_limpo]["tabela"]
             proc_limpo = limpar_numeros(canc["processo"])
-            if any(r.cells and proc_limpo == limpar_numeros(r.cells[-1].text) for r in mapa_tabelas[cnpj_limpo].rows[1:]):
+            if any(r.cells and proc_limpo == limpar_numeros(r.cells[-1].text) for r in tab.rows[1:]):
                 cancs_pendentes.append(canc)
 
     # Remoção assistida de caducidades cujo prazo de 30 dias já expirou
-    qtd_vencidos_removidos, alertas_vazia = remover_caducidades_vencidas_assistido(
-        doc, mapa_empresa_tabela, tipo_lista, data_hoje
+    qtd_vencidos_removidos, alertas_vazia, titulos_vencidos, emp_vencidos = remover_caducidades_vencidas_assistido(
+        doc, mapa_blocos_tbl, tipo_lista, data_hoje
     )
     acoes_manuais.extend(alertas_vazia)
+    elementos_destaque.extend(titulos_vencidos)
+    empresas_destaque_indice.extend(emp_vencidos)
 
     cabecalho_ok = cabecalho_ja_padronizado_e_atualizado(doc, data_hoje)
     houve_alteracao_word = bool(
@@ -1340,62 +1425,91 @@ def processar_documento(caminho_docx, tipo_lista, registros, caducidades, cancel
         else:
             print("  [i] Geração de PDF ignorada conforme solicitado.")
 
-        pendentes_cad = coletar_produtos_para_cancelamento(doc, mapa_empresa_tabela, data_hoje)
+        pendentes_cad = coletar_produtos_para_cancelamento(doc, mapa_blocos_tbl, data_hoje)
         return pendentes_cad, acoes_manuais
 
     # Aplica atualizações no Word
-    atualizar_cabecalho_data(doc, data_hoje)
     if not cabecalho_ok:
+        paragrafos_cab = atualizar_cabecalho_data(doc, data_hoje)
+        elementos_destaque.extend(paragrafos_cab)
         print(f"  [✔] Cabeçalho atualizado e padronizado (Calibri 9pt Negrito): {data_hoje.strftime('%d/%m/%Y')}.")
 
     for reg in registros:
         cnpj_limpo = limpar_numeros(reg["cnpj"])
-        if cnpj_limpo not in mapa_tabelas:
+        if cnpj_limpo not in mapa_blocos_cnpj:
             msg_manual = f"[{tipo_lista}] EMPRESA NOVA sem cadastro no Word: {reg['empresa']} (CNPJ: {reg['cnpj']}) | Marca: {reg['marca']} | Proc: {reg['processo']}"
             acoes_manuais.append(msg_manual)
             print(f"  [!] AÇÃO MANUAL NECESSÁRIA: Empresa nova '{reg['empresa']}' não está no Word.")
             continue
 
-        tabela = mapa_tabelas[cnpj_limpo]
+        bloco_emp = mapa_blocos_cnpj[cnpj_limpo]
+        tabela = bloco_emp["tabela"]
         if tipo_lista == "CHARUTOS":
             marca_final, tamanho = extrair_tamanho_charuto(reg["marca"])
-            ok, msg = inserir_linha_formatada(tabela, marca_final, reg["processo"], tamanho=tamanho)
+            ok, msg, nova_tr = inserir_linha_formatada(tabela, marca_final, reg["processo"], tamanho=tamanho)
         else:
-            ok, msg = inserir_linha_formatada(tabela, reg["marca"], reg["processo"])
+            ok, msg, nova_tr = inserir_linha_formatada(tabela, reg["marca"], reg["processo"])
+
+        if ok and nova_tr is not None:
+            elementos_destaque.append(nova_tr)
+            empresas_destaque_indice.append((tuple(bloco_emp["bookmarks"]), bloco_emp["empresa"]))
         print(f"  [{'+' if ok else '='}] Registro ({msg}): {reg['marca']} [{reg['empresa']}]")
 
     for cad in caducidades:
         cnpj_limpo = limpar_numeros(cad["cnpj"])
-        if cnpj_limpo not in mapa_tabelas:
+        if cnpj_limpo not in mapa_blocos_cnpj:
             acoes_manuais.append(f"[{tipo_lista}] Caducidade de empresa não localizada: {cad['empresa']} | Proc: {cad['processo']}")
             continue
-        ok, msg = aplicar_caducidade(mapa_tabelas[cnpj_limpo], cad)
+
+        bloco_emp = mapa_blocos_cnpj[cnpj_limpo]
+        ok, msg, novos_ps = aplicar_caducidade(bloco_emp["tabela"], cad)
+        if ok and novos_ps:
+            elementos_destaque.extend(novos_ps)
+            empresas_destaque_indice.append((tuple(bloco_emp["bookmarks"]), bloco_emp["empresa"]))
         print(f"  [{'!' if ok else '='}] Caducidade ({msg}): {cad['marca']} [{cad['empresa']}]")
 
     for canc in cancelamentos:
         cnpj_limpo = limpar_numeros(canc["cnpj"])
-        if cnpj_limpo not in mapa_tabelas:
+        if cnpj_limpo not in mapa_blocos_cnpj:
             print(f"  [=] Cancelamento 6011 (Empresa já não consta na lista): {canc['empresa']} | Proc: {canc['processo']}")
             continue
-        ok, msg = remover_cancelamento_definitivo(mapa_tabelas[cnpj_limpo], canc)
+
+        bloco_emp = mapa_blocos_cnpj[cnpj_limpo]
+        ok, msg = remover_cancelamento_definitivo(bloco_emp["tabela"], canc)
+        if ok:
+            elementos_destaque.append(bloco_emp["paragrafo_titulo"]._p)
+            empresas_destaque_indice.append((tuple(bloco_emp["bookmarks"]), bloco_emp["empresa"]))
         if "ATENÇÃO" in msg:
             acoes_manuais.append(f"[{tipo_lista}] {canc['empresa']} ficou SEM MARCAS após cancelamento 6011 — remover bloco e índice!")
         print(f"  [{'-' if ok else '='}] Cancelamento 6011 ({msg}): {canc['marca']} [{canc['empresa']}]")
 
-    # 1. Salva o Word preservando as marcações amarelas internas
+    # --- MARCAÇÃO AMARELA EXCLUSIVA NO WORD (SOMENTE ALTERAÇÕES DESTA EXECUÇÃO) ---
+    # 1. Remove destaques antigos da versão anterior para não misturar edições
+    remover_marcacoes_amarelas_xml(doc)
+
+    # 2. Aplica amarelo em tudo o que foi adicionado/alterado agora
+    qtd_destaques_word = 0
+    for el_xml in elementos_destaque:
+        qtd_destaques_word += aplicar_highlight_amarelo_no_elemento(el_xml)
+
+    # 3. Destaca no índice EMPRESAS cada empresa modificada nesta execução
+    empresas_unicas = set(empresas_destaque_indice)
+    for bms, nome_emp in empresas_unicas:
+        qtd_destaques_word += destacar_empresa_no_indice(doc, bms, nome_emp)
+
+    # 4. Salva o Word com as alterações marcadas em amarelo
     caminho_word_out = os.path.join(PASTA_SAIDA, f"{nome_base}.docx")
     doc.save(caminho_word_out)
-    print(f"  [✔] Novo Word salvo (com correções e destaques internos): {caminho_word_out}")
+    print(f"  [✔] Novo Word salvo ({qtd_destaques_word} trecho(s) alterado(s) marcado(s) em amarelo): {caminho_word_out}")
 
-    # 2. Gera o PDF a partir de uma cópia limpa (SEM nenhuma marcação amarela)
+    # 5. Gera o PDF a partir de uma cópia 100% limpa (ZERO marcação amarela para publicação)
     try:
-        qtd_hl = gerar_pdf_sem_amarelo(caminho_word_out, caminho_pdf_out)
-        extra = f" ({qtd_hl} marcação(ões) amarela(s) removida(s) para publicação)" if qtd_hl else ""
-        print(f"  [✔] Novo PDF limpo gerado: {caminho_pdf_out}{extra}")
+        gerar_pdf_sem_amarelo(caminho_word_out, caminho_pdf_out)
+        print(f"  [✔] Novo PDF oficial gerado (100% limpo, sem marcações amarelas): {caminho_pdf_out}")
     except Exception as e:
         print(f"  [ERRO PDF] Não foi possível converter para PDF automaticamente: {e}")
 
-    pendentes_cad = coletar_produtos_para_cancelamento(doc, mapa_empresa_tabela, data_hoje)
+    pendentes_cad = coletar_produtos_para_cancelamento(doc, mapa_blocos_tbl, data_hoje)
     return pendentes_cad, acoes_manuais
 
 
