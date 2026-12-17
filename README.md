@@ -11,34 +11,44 @@ Automação em Python desenvolvida para processar semanalmente as Resoluções-R
 ## Principais Funcionalidades
 
 * **Leitura inteligente de PDFs do DOU (Multi-modelos + OCR):**
-  * Detecta automaticamente o layout de colunas da página (1, 2 ou 3 colunas) analisando a posição real das palavras, evitando cortes ou mistura de texto entre seções.
+  * Detecta automaticamente o layout de colunas da página (1, 2 ou 3 colunas) analisando a posição real das palavras, preservando o início de cada coluna e evitando mistura de texto entre seções.
   * Suporta múltiplos formatos de data (Extrato Diário, cabeçalho oficial do DOU e fallback pelo código de autenticidade da Imprensa Nacional).
   * Aciona **OCR (`pytesseract`)** automaticamente quando encontra PDFs salvos como imagem/escaneados.
-  * Filtra exclusivamente resoluções de **Produtos Fumígenos**, ignorando retificações (`RETIFICAÇÃO` / `Onde se lê:`) e outras gerências da ANVISA, com deduplicação automática por número de processo.
-* **Atualização fiel dos documentos Word (`.docx`):**
+  * Filtra exclusivamente resoluções de **Produtos Fumígenos**, com deduplicação automática por número de processo.
+* **Alertas de Retificação e Sinalização de Indeferimentos:**
+  * Extrai e exibe no terminal todos os pares **`Onde se lê:` / `Leia-se:`** dos blocos de **RETIFICAÇÃO** da GGTAB para conferência manual rápida (ex.: ajustes de embalagem ou correções de nº de processo).
+  * Sinaliza no resumo do terminal os **indeferimentos** da edição (sem alterar o Word automaticamente, respeitando eventuais recursos administrativos com efeito suspensivo).
+* **Atualização fiel dos documentos Word (`.docx`) + Auditoria de CNPJs:**
   * Edita os documentos base preservando 100% do layout oficial (brasão, margens, rodapé, numeração de páginas, índice de empresas, decisões judiciais e recursos).
   * Clona o XML exato das linhas existentes para inserir novas marcas em **ordem alfabética** com a mesma fonte, bordas e numeração automática.
   * Padroniza a data no cabeçalho `(ATUALIZADA EM DD DE MÊS DE AAAA)` em **Calibri 9pt Negrito** nos dois documentos.
   * Separa automaticamente **Cigarros** (`cigarro com filtro`, `sem filtro`, `kretek`) de **Charutos e Diversos** (`charuto`, `cigarro de palha`, `fumo desfiado`, `fumo para narguilé`, etc.), extraindo medidas de charuto (ex.: `127 x 63`) para a coluna `TAMANHO`.
+  * **Auditoria preventiva de CNPJs:** valida dígitos verificadores (módulo 11), formatação da barra e duplicidades no `.docx` base, exibindo alertas no checklist final.
+  * **Mapeamento exato de empresas:** associa cada tabela ao parágrafo imediatamente anterior ao `CNPJ:`, garantindo precisão mesmo para empresas sem sufixos societários (`LTDA`, `ME`, `EPP`).
 * **Preservação interna vs. PDF limpo para publicação:**
   * Mantém eventuais destaques amarelos de controle interno no arquivo **`.docx`**.
   * Gera o **`.pdf`** a partir de uma cópia temporária com **100% das marcações amarelas removidas** via XML (incluindo destaques dentro de hiperlinks no índice de empresas).
-* **Verificação inteligente de atualização:**
-  * Se o Word já estiver atualizado na data de hoje e sem pendências do DOU, o script não gera um novo `.docx` duplicado e pergunta no terminal se você deseja apenas gerar o PDF limpo.
+* **Remoção assistida de caducidades vencidas (> 30 dias):**
+  * Detecta automaticamente produtos cujo prazo de 30 dias de recolhimento já expirou e pergunta no terminal se você deseja removê-los do Word, refletindo a atualização no PDF limpo e na planilha Excel.
+* **Verificação inteligente de atualização e arquivamento de PDFs:**
+  * Se o Word já estiver atualizado na data de hoje e sem pendências, não gera um `.docx` duplicado e pergunta se você deseja gerar apenas o PDF limpo.
+  * Ao final, oferece mover os PDFs já lidos para **`arquivos_dou/processados/`**, evitando releituras lentas nas semanas seguintes.
 * **Planilha única contínua de caducidades (`Controle_Produtos_Para_Cancelamento.xlsx`):**
   * Mantém e atualiza sempre o **mesmo arquivo Excel** (sem proliferar versões).
-  * Organiza os produtos aguardando o término do prazo de 30 dias em **1 aba por tipo de produto** e **1 coluna por empresa**, com ordenação por urgência, legenda fixa e esquema de cores.
+  * Organiza os produtos em **1 aba por tipo de produto** e **1 coluna por empresa**, ordenados por urgência, com legenda fixa e esquema de cores.
 
 ---
 
 ## Regras de Negócio Aplicadas
 
-| Código / Assunto no DOU | Ação no Word | Observação |
+| Código / Tipo no DOU | Ação no Word / Terminal | Observação |
 | :--- | :--- | :--- |
 | **6001 / 6071** (Deferimento de Registro) | Insere nova linha na tabela da empresa (ordem alfabética) | Se a empresa ainda não existir no Word, exibe alerta no checklist manual (o DOU não informa endereço/CEP). |
-| **6012** (Cancelamento por Caducidade) | Mantém a marca e adiciona o texto oficial de recolhimento em **30 dias** (`Data do DOU + 30d`) | Passa a ser monitorada automaticamente no radar do terminal e na planilha Excel. |
+| **6012** (Cancelamento por Caducidade) | Mantém a marca e adiciona o texto oficial de recolhimento em **30 dias** (`Data do DOU + 30d`) | Monitorada automaticamente no radar do terminal e no Excel; após vencer, entra na **remoção assistida**. |
 | **6011** (Cancelamento Definitivo ANVISA) | Remove a linha do produto da tabela | Se a empresa ficar sem marcas, alerta no checklist manual para remoção do bloco e do índice. |
-| **6003 / 6072** (Renovação) e **Retificações** | Ignorados | Não geram inclusão/exclusão nesta rotina. |
+| **Indeferimentos** (RE de Indeferimento) | Apenas sinalização informativa no terminal | Não altera o Word automaticamente devido à possibilidade de recurso com efeito suspensivo. |
+| **Retificações** (`Onde se lê` / `Leia-se`) | Exibe alerta comparativo no terminal | Facilita conferência manual de ajustes de embalagem ou número de processo. |
+| **6003 / 6072** (Deferimento de Renovação) | Ignorados | Produtos já constam nas listas oficiais. |
 
 ---
 
@@ -48,7 +58,7 @@ A planilha `Controle_Produtos_Para_Cancelamento.xlsx` exibe uma legenda fixa no 
 
 | Cor | Status | Regra de Prazo | Ação Esperada |
 | :--- | :--- | :--- | :--- |
-| **Vermelho** | `VENCIDO` | Prazo de 30 dias já expirou (`< 0 dias`) | Remover o produto definitivamente do Word |
+| **Vermelho** | `VENCIDO` | Prazo de 30 dias já expirou (`< 0 dias`) | Remover definitivamente (pode usar a remoção assistida no terminal) |
 | **Laranja** | `CRÍTICO` | Vence entre **0 e 7 dias** | Monitorar remoção para a próxima segunda-feira |
 | **Amarelo** | `ATENÇÃO` | Vence entre **8 e 15 dias** | Em contagem intermediária |
 | **Verde** | `NO PRAZO` | Mais de **15 dias** restantes | Acompanhamento regular |
@@ -67,7 +77,8 @@ Projeto_Listas_ANVISA/
 ├── Controle_Produtos_Para_Cancelamento.xlsx        # Planilha única gerada/atualizada pelo robô
 ├── arquivos_dou/                                   # Pasta de entrada: PDFs do DOU da semana
 │   ├── RE_XXXX_Deferimento.pdf
-│   └── RE_YYYY_Caducidade.pdf
+│   ├── RE_YYYY_Caducidade.pdf
+│   └── processados/                                # Criada automaticamente se optar por arquivar os PDFs lidos
 └── saida/                                          # Criada automaticamente com os arquivos finais
     ├── Relação de Cigarros - AAAA-MM-DD.docx
     ├── Relação de Cigarros - AAAA-MM-DD.pdf
