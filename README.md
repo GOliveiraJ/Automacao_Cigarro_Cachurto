@@ -38,6 +38,9 @@ Automação em Python desenvolvida para processar semanalmente as Resoluções-R
 * **Planilha única contínua de caducidades (`Controle_Produtos_Para_Cancelamento.xlsx`):**
   * Mantém e atualiza sempre o **mesmo arquivo Excel** (sem proliferar versões).
   * Organiza os produtos em **1 aba por tipo de produto** e **1 coluna por empresa**, ordenados por urgência, com legenda fixa e esquema de cores.
+* **Controle visual de alterações no Word vs. PDF limpo para publicação:**
+  * Ao gerar uma nova versão do **`.docx`**, remove automaticamente os destaques amarelos da semana anterior e marca em **amarelo exclusivamente o que mudou nesta edição** (novos registros inseridos, avisos de caducidade adicionados, CNPJs padronizados, data atualizada do cabeçalho e empresas alteradas no índice `EMPRESAS`).
+  * Gera o **`.pdf`** a partir de uma cópia temporária com **100% das marcações amarelas removidas** via XML (corpo, tabelas, cabeçalho e hiperlinks do índice), mantendo o arquivo oficial intacto para publicação.
 
 ---
 
