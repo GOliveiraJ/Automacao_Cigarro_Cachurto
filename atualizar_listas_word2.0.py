@@ -2,6 +2,8 @@ import os
 import re
 import copy
 import shutil
+import unicodedata
+from difflib import SequenceMatcher
 from datetime import datetime, timedelta
 import pdfplumber
 import pytesseract
@@ -39,10 +41,20 @@ MESES_EXTENSO = {
     9: 'SETEMBRO', 10: 'OUTUBRO', 11: 'NOVEMBRO', 12: 'DEZEMBRO'
 }
 
+PADRAO_CNPJ_OFICIAL = re.compile(r'^\d{2}\.\d{3}\.\d{3}/\d{4}-\d{2}$')
+
 
 def limpar_numeros(texto):
     """Retorna apenas dígitos (para comparar CNPJ e Nº de Processo com segurança)"""
     return re.sub(r'\D', '', str(texto or ''))
+
+
+def formatar_cnpj(cnpj_digitos):
+    """Formata 14 dígitos no padrão oficial XX.XXX.XXX/XXXX-XX"""
+    d = limpar_numeros(cnpj_digitos)
+    if len(d) != 14:
+        return cnpj_digitos
+    return f"{d[:2]}.{d[2:5]}.{d[5:8]}/{d[8:12]}-{d[12:]}"
 
 
 def validar_cnpj_digitos(cnpj_digitos):
@@ -58,6 +70,44 @@ def validar_cnpj_digitos(cnpj_digitos):
         if int(cnpj_digitos[pos]) != dv:
             return False
     return True
+
+
+def normalizar_endereco(texto):
+    """Normaliza logradouro/CEP para comparar endereços ignorando abreviações e acentos"""
+    txt = unicodedata.normalize('NFKD', str(texto or '')).encode('ascii', 'ignore').decode('ascii').upper()
+    txt = re.sub(r'\bRUA\b', 'R', txt)
+    txt = re.sub(r'\bAVENIDA\b', 'AV', txt)
+    txt = re.sub(r'\bESTRADA\b', 'EST', txt)
+    txt = re.sub(r'\bRODOVIA\b', 'ROD', txt)
+    txt = re.sub(r'\bCEP\b', '', txt)
+    txt = re.sub(r'[^A-Z0-9\s]', ' ', txt)
+    return re.sub(r'\s+', ' ', txt).strip()
+
+
+def extrair_cep(texto):
+    """Extrai os dígitos do CEP de um bloco de endereço"""
+    m = re.search(r'CEP\s*:?\s*([\d.\-]+)', str(texto or ''), re.IGNORECASE)
+    if m:
+        dig = limpar_numeros(m.group(1))
+        if len(dig) >= 7:
+            return dig
+    return ""
+
+
+def enderecos_sao_iguais(end1, end2):
+    """Verifica se dois endereços representam o mesmo local (tolerando abreviações e pontuação)"""
+    n1 = normalizar_endereco(end1)
+    n2 = normalizar_endereco(end2)
+    if not n1 or not n2:
+        return False
+    if n1 == n2:
+        return True
+    sim = SequenceMatcher(None, n1, n2).ratio()
+    cep1 = extrair_cep(end1)
+    cep2 = extrair_cep(end2)
+    if cep1 and cep2 and cep1 == cep2 and sim >= 0.65:
+        return True
+    return sim >= 0.85
 
 
 def encontrar_docx_recente(prefixos):
@@ -276,7 +326,6 @@ def analisar_pdfs_dou():
         texto = extrair_texto_pdf(caminho)
         data_dou = extrair_data_dou(texto) or datetime.now().strftime("%d/%m/%Y")
 
-        # Captura retificações da GGTAB (com deduplicação)
         for ret in extrair_retificacoes_ggtab(texto):
             chave_ret = (limpar_numeros(ret["onde_proc"]), limpar_numeros(ret["leia_proc"]), ret["leia_marca"][:40])
             if chave_ret not in retifs_vistas:
@@ -386,7 +435,7 @@ def analisar_pdfs_dou():
 
 
 # ==============================================================================
-# 2. FORMATAÇÃO DO WORD (MANTÉM AMARELO) E EXPORTAÇÃO DE PDF LIMPO (SEM AMARELO)
+# 2. FORMATAÇÃO DO WORD, CORREÇÃO DE CNPJs, DUPLICATAS E EXPORTAÇÃO DE PDF LIMPO
 # ==============================================================================
 
 def remover_marcacoes_amarelas_xml(doc):
@@ -482,67 +531,331 @@ def atualizar_cabecalho_data(doc, data_hoje):
                     _aplicar_fonte_padrao_cabecalho(novo_run)
 
 
-def mapear_tabelas_e_auditar(doc):
-    """
-    Vincula cada tabela do documento ao CNPJ e ao nome da empresa (capturado de forma
-    definitiva pelo parágrafo não-vazio imediatamente anterior à linha 'CNPJ:').
-    Também realiza auditoria de consistência (CNPJs duplicados, inválidos ou mal formatados).
-    """
-    mapa_tabelas = {}       # cnpj_limpo -> tabela (primeira ocorrência)
-    mapa_empresa_tabela = {}  # tabela._tbl -> nome_empresa
-    alertas_cnpj = []
-    empresas_por_cnpj = {}
+def substituir_cnpj_no_paragrafo(paragrafo, cnpj_formatado):
+    """Substitui o valor do CNPJ no parágrafo preservando exatamente fonte, tamanho e negrito"""
+    padrao_valor = re.compile(r'([\d./-]{11,22})')
+    for run in paragrafo.runs:
+        if padrao_valor.search(run.text):
+            run.text = padrao_valor.sub(cnpj_formatado, run.text, count=1)
+            return True
+    if paragrafo.runs:
+        novo_txt = re.sub(
+            r'(CNPJ\s*:\s*)([\d./-]+)',
+            rf'\g<1>{cnpj_formatado}',
+            paragrafo.text,
+            count=1,
+            flags=re.IGNORECASE
+        )
+        paragrafo.runs[0].text = novo_txt
+        for r in paragrafo.runs[1:]:
+            r.text = ""
+        return True
+    return False
 
+
+def mapear_blocos_empresas(doc):
+    """
+    Mapeia cada bloco completo de empresa no corpo do documento:
+    - Título (parágrafo não-vazio imediatamente anterior ao CNPJ), bookmarks do TOC,
+      parágrafo do CNPJ, endereço, conjunto de processos, tabela e elementos XML do bloco.
+    """
     body = doc.element.body
+    children = list(body.iterchildren())
     tabelas_obj = {t._tbl: t for t in doc.tables}
     paragrafos_obj = {p._p: p for p in doc.paragraphs}
 
-    ultimo_cnpj_limpo = None
-    ultimo_cnpj_bruto = None
-    ultima_empresa = "EMPRESA NÃO IDENTIFICADA"
-    ultimo_texto_nao_vazio = ""
+    blocos = []
+    for idx, child in enumerate(children):
+        if child not in paragrafos_obj:
+            continue
+        p_cnpj = paragrafos_obj[child]
+        m = re.search(r'CNPJ:\s*([\d./-]+)', p_cnpj.text, re.IGNORECASE)
+        if not m:
+            continue
 
-    for child in body.iterchildren():
-        if child in paragrafos_obj:
-            txt = paragrafos_obj[child].text.strip()
-            if not txt:
+        cnpj_bruto = m.group(1).strip()
+        cnpj_limpo = limpar_numeros(cnpj_bruto)
+
+        # Parágrafo não-vazio imediatamente anterior ao CNPJ = nome da empresa
+        titulo_idx = None
+        for k in range(idx - 1, -1, -1):
+            if children[k] in paragrafos_obj and paragrafos_obj[children[k]].text.strip():
+                titulo_idx = k
+                break
+        if titulo_idx is None:
+            continue
+
+        p_titulo = paragrafos_obj[children[titulo_idx]]
+        nome_empresa = re.sub(r'^\d+\.\s*', '', p_titulo.text.strip()).strip()
+        bookmarks = [
+            b.get(qn('w:name'))
+            for b in children[titulo_idx].xpath('.//*[local-name()="bookmarkStart"]')
+            if b.get(qn('w:name'))
+        ]
+
+        # Coleta linhas de endereço até a tabela da empresa
+        tabela_idx = None
+        linhas_endereco = []
+        for k in range(idx + 1, len(children)):
+            ch = children[k]
+            if ch in tabelas_obj:
+                tabela_idx = k
+                break
+            elif ch in paragrafos_obj:
+                t_sub = paragrafos_obj[ch].text.strip()
+                if t_sub and not t_sub.lower().startswith("em atendimento"):
+                    linhas_endereco.append(t_sub)
+                if re.search(r'CNPJ:\s*([\d./-]+)', t_sub, re.IGNORECASE):
+                    break
+
+        if tabela_idx is None:
+            continue
+
+        tabela = tabelas_obj[children[tabela_idx]]
+        processos = set()
+        for row in tabela.rows[1:]:
+            if not row.cells:
                 continue
-            m = re.search(r'CNPJ:\s*([\d./-]+)', txt, re.IGNORECASE)
-            if m:
-                ultimo_cnpj_bruto = m.group(1).strip()
-                ultimo_cnpj_limpo = limpar_numeros(ultimo_cnpj_bruto)
-                ultima_empresa = re.sub(r'^\d+\.\s*', '', ultimo_texto_nao_vazio).strip() or "EMPRESA NÃO IDENTIFICADA"
+            pl = limpar_numeros(row.cells[-1].text)
+            if pl:
+                processos.add(pl)
 
-                barra_incorreta = ('/' in ultimo_cnpj_bruto) and not re.search(r'/\d{4}[-.]?\d{2}$', ultimo_cnpj_bruto)
-                if len(ultimo_cnpj_limpo) != 14 or not validar_cnpj_digitos(ultimo_cnpj_limpo):
-                    alertas_cnpj.append(
-                        f"CNPJ inválido ({len(ultimo_cnpj_limpo)} dígitos): '{ultimo_cnpj_bruto}' — Empresa: {ultima_empresa}"
-                    )
-                elif barra_incorreta:
-                    alertas_cnpj.append(
-                        f"CNPJ com formatação incorreta: '{ultimo_cnpj_bruto}' — Empresa: {ultima_empresa}"
-                    )
+        # Inclui parágrafos vazios logo após a tabela (espaçadores daquela empresa)
+        fim_idx = tabela_idx
+        for k in range(tabela_idx + 1, len(children)):
+            ch = children[k]
+            if ch in paragrafos_obj and not paragrafos_obj[ch].text.strip():
+                fim_idx = k
             else:
-                ultimo_texto_nao_vazio = txt
-        elif child in tabelas_obj and ultimo_cnpj_limpo:
-            tab = tabelas_obj[child]
-            mapa_empresa_tabela[child] = ultima_empresa
-            if ultimo_cnpj_limpo in mapa_tabelas:
-                emp_ant = empresas_por_cnpj[ultimo_cnpj_limpo]
-                alertas_cnpj.append(
-                    f"CNPJ duplicado ({ultimo_cnpj_bruto}): '{emp_ant}' e '{ultima_empresa}'"
+                break
+
+        blocos.append({
+            "empresa": nome_empresa,
+            "cnpj_bruto": cnpj_bruto,
+            "cnpj_limpo": cnpj_limpo,
+            "paragrafo_cnpj": p_cnpj,
+            "bookmarks": bookmarks,
+            "endereco": " | ".join(linhas_endereco),
+            "processos": processos,
+            "tabela": tabela,
+            "elementos_bloco": children[titulo_idx:fim_idx + 1],
+        })
+
+    return blocos
+
+
+def remover_bloco_e_atualizar_indice(doc, bloco):
+    """
+    Remove o bloco completo da empresa no corpo do documento E sua entrada no índice
+    (EMPRESAS), preservando integralmente o campo TOC (begin/separate/end) e
+    renumerando todas as entradas restantes sequencialmente (1., 2., 3., ...).
+    """
+    body = doc.element.body
+
+    # 1. Remove os elementos do corpo da empresa (título, CNPJ, endereço, tabela e espaçadores)
+    for el in bloco["elementos_bloco"]:
+        if el.getparent() is not None:
+            el.getparent().remove(el)
+
+    # 2. Localiza o índice TOC entre fldChar begin e fldChar end
+    def localizar_limites_toc():
+        ch_list = list(body.iterchildren())
+        ini = fim = None
+        for i, ch in enumerate(ch_list):
+            flds = [f.get(qn('w:fldCharType')) for f in ch.xpath('.//*[local-name()="fldChar"]')]
+            if 'begin' in flds and ini is None:
+                instr = "".join(t.text or "" for t in ch.xpath('.//*[local-name()="instrText"]'))
+                if 'TOC' in instr.upper():
+                    ini = i
+            elif 'end' in flds and ini is not None:
+                fim = i
+                break
+        return ch_list, ini, fim
+
+    children, toc_i, toc_f = localizar_limites_toc()
+    if toc_i is None or toc_f is None:
+        return True
+
+    toc_paragrafos = children[toc_i:toc_f]
+    anchors_alvo = set(bloco["bookmarks"])
+
+    # Encontra o parágrafo correspondente no índice (primeiro por bookmark _Toc, depois por nome)
+    p_remover = None
+    for p_el in toc_paragrafos:
+        hlinks = p_el.xpath('.//*[local-name()="hyperlink"]')
+        anchors_p = {h.get(qn('w:anchor')) for h in hlinks if h.get(qn('w:anchor'))}
+        if anchors_alvo and anchors_alvo.intersection(anchors_p):
+            p_remover = p_el
+            break
+
+    if p_remover is None:
+        nome_norm = bloco["empresa"].upper()
+        for p_el in reversed(toc_paragrafos):
+            txt_p = "".join(t.text or "" for t in p_el.xpath('.//*[local-name()="t"]')).upper()
+            if nome_norm in txt_p:
+                p_remover = p_el
+                break
+
+    if p_remover is not None:
+        # Se for o 1º item do TOC (contém begin + instrText + separate), transfere para o 2º item
+        if p_remover == toc_paragrafos[0] and len(toc_paragrafos) > 1:
+            prox_p = toc_paragrafos[1]
+            runs_campo = []
+            for child_r in list(p_remover):
+                if child_r.tag == qn('w:r'):
+                    runs_campo.append(child_r)
+                    if child_r.xpath('.//*[local-name()="fldChar"][@*[local-name()="fldCharType"]="separate"]'):
+                        break
+            insert_pos = 1 if (len(prox_p) > 0 and prox_p[0].tag == qn('w:pPr')) else 0
+            for r_el in reversed(runs_campo):
+                p_remover.remove(r_el)
+                prox_p.insert(insert_pos, r_el)
+
+        p_remover.getparent().remove(p_remover)
+
+    # 3. Renumera sequencialmente todos os itens restantes do índice (1., 2., ..., N.)
+    children_atual, toc_i, toc_f = localizar_limites_toc()
+    if toc_i is not None and toc_f is not None:
+        num = 1
+        for p_el in children_atual[toc_i:toc_f]:
+            for t_el in p_el.xpath('.//*[local-name()="t"]'):
+                if t_el.text and re.match(r'^\s*\d+\.\s*$', t_el.text):
+                    t_el.text = f"{num}."
+                    num += 1
+                    break
+                elif t_el.text and re.match(r'^\s*\d+\.\s+', t_el.text):
+                    t_el.text = re.sub(r'^\s*\d+\.', f'{num}.', t_el.text, count=1)
+                    num += 1
+                    break
+
+    return True
+
+
+def auditar_e_corrigir_base_word(doc, tipo_lista):
+    """
+    Audita o .docx base e oferece correções assistidas (S/N) antes de gerar Word e PDF:
+    1. Formatação de CNPJ (XX.XXX.XXX/XXXX-XX) para CNPJs com 14 dígitos válidos.
+    2. Exclusão de empresas duplicadas (somente quando CNPJ, produtos e endereço coincidem),
+       ajustando o corpo e renumerando o índice EMPRESAS perfeitamente.
+    Retorna: (mapa_tabelas, mapa_empresa_tabela, houve_correcao, alertas_manuais)
+    """
+    blocos = mapear_blocos_empresas(doc)
+    houve_correcao = False
+    alertas_manuais = []
+
+    cnpjs_para_formatar = []
+    cnpjs_invalidos = []
+
+    for b in blocos:
+        if len(b["cnpj_limpo"]) != 14 or not validar_cnpj_digitos(b["cnpj_limpo"]):
+            cnpjs_invalidos.append(b)
+        elif not PADRAO_CNPJ_OFICIAL.match(b["cnpj_bruto"]):
+            cnpjs_para_formatar.append(b)
+
+    # 1. Alerta de CNPJs realmente inválidos (não altera automaticamente)
+    if cnpjs_invalidos:
+        print(f"  [!] CNPJ(s) INVÁLIDO(s) no .docx base (conferir manualmente):")
+        for b in cnpjs_invalidos:
+            msg = f"CNPJ inválido ({len(b['cnpj_limpo'])} dígitos): '{b['cnpj_bruto']}' — Empresa: {b['empresa']}"
+            print(f"      • {msg}")
+            alertas_manuais.append(f"[{tipo_lista}] {msg}")
+
+    # 2. Padronização assistida de CNPJs com formatação incorreta
+    if cnpjs_para_formatar:
+        print(f"\n  [!] AUDITORIA DE CNPJ — {len(cnpjs_para_formatar)} CNPJ(s) com formatação incorreta em {tipo_lista}:")
+        for b in cnpjs_para_formatar:
+            print(f"      • {b['empresa']}: '{b['cnpj_bruto']}'  --->  '{formatar_cnpj(b['cnpj_limpo'])}'")
+
+        resp = input("  [?] Deseja corrigir a formatação desses CNPJs no Word e no PDF agora? (S/N): ").strip().upper()
+        if resp in ("S", "SIM"):
+            corrigidos = 0
+            for b in cnpjs_para_formatar:
+                novo = formatar_cnpj(b["cnpj_limpo"])
+                if substituir_cnpj_no_paragrafo(b["paragrafo_cnpj"], novo):
+                    b["cnpj_bruto"] = novo
+                    corrigidos += 1
+            if corrigidos > 0:
+                houve_correcao = True
+                print(f"  [✔] {corrigidos} CNPJ(s) padronizado(s) para XX.XXX.XXX/XXXX-XX com sucesso.")
+        else:
+            print("  [i] Formatação de CNPJs mantida como está.")
+            for b in cnpjs_para_formatar:
+                alertas_manuais.append(
+                    f"[{tipo_lista}] CNPJ fora do padrão: '{b['cnpj_bruto']}' — Empresa: {b['empresa']}"
                 )
-            else:
-                mapa_tabelas[ultimo_cnpj_limpo] = tab
-                empresas_por_cnpj[ultimo_cnpj_limpo] = ultima_empresa
 
-    return mapa_tabelas, mapa_empresa_tabela, alertas_cnpj
+    # 3. Detecção e exclusão assistida de empresas duplicadas (mesmo CNPJ + mesmos produtos + mesmo endereço)
+    por_cnpj = {}
+    for b in blocos:
+        if b["cnpj_limpo"]:
+            por_cnpj.setdefault(b["cnpj_limpo"], []).append(b)
+
+    duplicatas_exatas = []
+    duplicatas_divergentes = []
+
+    for cnpj_limpo, lista in por_cnpj.items():
+        if len(lista) <= 1:
+            continue
+        base = lista[0]
+        for dup in lista[1:]:
+            mesmo_prod = (base["processos"] == dup["processos"] and len(base["processos"]) > 0)
+            mesmo_end = enderecos_sao_iguais(base["endereco"], dup["endereco"])
+            if mesmo_prod and mesmo_end:
+                duplicatas_exatas.append((base, dup))
+            else:
+                duplicatas_divergentes.append((base, dup, mesmo_prod, mesmo_end))
+
+    if duplicatas_exatas:
+        print(f"\n  [!] EMPRESA(S) DUPLICADA(S) DETECTADA(S) EM {tipo_lista} (mesmo CNPJ, mesmos produtos e mesmo endereço):")
+        for base, dup in duplicatas_exatas:
+            print(f"      • CNPJ: {formatar_cnpj(base['cnpj_limpo'])} | Processos: {len(base['processos'])} marca(s) idêntica(s)")
+            print(f"        Manter:  {base['empresa']} ({base['endereco']})")
+            print(f"        Remover: {dup['empresa']} ({dup['endereco']})")
+
+        resp = input(
+            f"  [?] Deseja excluir a(s) {len(duplicatas_exatas)} empresa(s) duplicada(s) e ajustar o índice/PDF perfeitamente? (S/N): "
+        ).strip().upper()
+        if resp in ("S", "SIM"):
+            removidas = 0
+            for base, dup in duplicatas_exatas:
+                if remover_bloco_e_atualizar_indice(doc, dup):
+                    removidas += 1
+            if removidas > 0:
+                houve_correcao = True
+                print(f"  [✔] {removidas} empresa(s) duplicada(s) removida(s) do corpo e do índice (numeração reajustada).")
+        else:
+            print("  [i] Empresas duplicadas mantidas no documento.")
+            for base, dup in duplicatas_exatas:
+                alertas_manuais.append(
+                    f"[{tipo_lista}] CNPJ duplicado ({formatar_cnpj(base['cnpj_limpo'])}): '{base['empresa']}' e '{dup['empresa']}'"
+                )
+
+    if duplicatas_divergentes:
+        print(f"\n  [!] CNPJ(s) REPETIDO(s) COM PRODUTOS OU ENDEREÇOS DIFERENTES (conferência manual obrigatória):")
+        for base, dup, mp, me in duplicatas_divergentes:
+            motivo = "produtos diferentes" if not mp else "endereços diferentes"
+            msg = f"CNPJ duplicado com {motivo} ({formatar_cnpj(base['cnpj_limpo'])}): '{base['empresa']}' e '{dup['empresa']}'"
+            print(f"      • {msg}")
+            alertas_manuais.append(f"[{tipo_lista}] {msg}")
+
+    # Remapeia o documento atualizado após eventuais remoções
+    blocos_finais = mapear_blocos_empresas(doc)
+    mapa_tabelas = {}
+    mapa_empresa_tabela = {}
+    for b in blocos_finais:
+        mapa_empresa_tabela[b["tabela"]._tbl] = b["empresa"]
+        if b["cnpj_limpo"] not in mapa_tabelas:
+            mapa_tabelas[b["cnpj_limpo"]] = b["tabela"]
+
+    return mapa_tabelas, mapa_empresa_tabela, houve_correcao, alertas_manuais
 
 
 def inserir_linha_formatada(tabela, marca_texto, processo, tamanho=None):
     """Clona a formatação da última linha da tabela e insere o novo produto em ordem alfabética"""
     proc_limpo = limpar_numeros(processo)
     for row in tabela.rows[1:]:
+        if not row.cells:
+            continue
         if proc_limpo and proc_limpo == limpar_numeros(row.cells[-1].text):
             return False, "Já constava na lista"
 
@@ -550,6 +863,8 @@ def inserir_linha_formatada(tabela, marca_texto, processo, tamanho=None):
 
     idx_insercao = len(tabela.rows)
     for idx, row in enumerate(tabela.rows[1:], start=1):
+        if not row.cells:
+            continue
         if marca_texto.upper() < row.cells[0].text.strip().upper():
             idx_insercao = idx
             break
@@ -597,6 +912,8 @@ def aplicar_caducidade(tabela, cad):
     )
 
     for row in tabela.rows[1:]:
+        if not row.cells:
+            continue
         if proc_limpo and proc_limpo == limpar_numeros(row.cells[-1].text):
             if "Cancelado por caducidade" in row.cells[0].text:
                 return False, f"Aviso já constava (recolhimento até {dt_recolhimento})"
@@ -613,6 +930,8 @@ def remover_cancelamento_definitivo(tabela, canc):
     """Remove a linha do produto cancelado definitivamente (Assunto 6011)"""
     proc_limpo = limpar_numeros(canc["processo"])
     for row in tabela.rows[1:]:
+        if not row.cells:
+            continue
         if proc_limpo and proc_limpo == limpar_numeros(row.cells[-1].text):
             tr = row._tr
             tr.getparent().remove(tr)
@@ -632,6 +951,8 @@ def remover_caducidades_vencidas_assistido(doc, mapa_empresa_tabela, tipo_lista,
     for tabela in doc.tables:
         empresa = mapa_empresa_tabela.get(tabela._tbl, "EMPRESA NÃO IDENTIFICADA")
         for row in tabela.rows[1:]:
+            if not row.cells:
+                continue
             txt = row.cells[0].text
             if "Cancelado por caducidade" in txt:
                 m_lim = re.search(r'at[ée]\s+o\s+dia\s+(\d{2}/\d{2}/\d{4})', txt, re.IGNORECASE)
@@ -711,14 +1032,13 @@ def classificar_tipo_produto(marca_texto):
 
 
 def coletar_produtos_para_cancelamento(doc, mapa_empresa_tabela, data_hoje):
-    """
-    Varre o documento Word e coleta todos os produtos em prazo de 30 dias de caducidade,
-    utilizando o mapeamento exato de empresas (parágrafo imediatamente anterior ao CNPJ).
-    """
+    """Varre o Word e coleta todos os produtos em prazo de 30 dias de caducidade"""
     pendentes = []
     for tabela in doc.tables:
         empresa_atual = mapa_empresa_tabela.get(tabela._tbl, "EMPRESA NÃO IDENTIFICADA")
         for row in tabela.rows[1:]:
+            if not row.cells:
+                continue
             txt_celula = row.cells[0].text
             if "Cancelado por caducidade" in txt_celula:
                 marca_nome = row.cells[0].paragraphs[0].text.strip()
@@ -951,14 +1271,9 @@ def processar_documento(caminho_docx, tipo_lista, registros, caducidades, cancel
     print(f"  Arquivo base: {caminho_docx}")
 
     doc = Document(caminho_docx)
-    mapa_tabelas, mapa_empresa_tabela, alertas_cnpj = mapear_tabelas_e_auditar(doc)
 
-    acoes_manuais = []
-    if alertas_cnpj:
-        print(f"  [!] AUDITORIA DE CNPJs ({len(alertas_cnpj)} inconsistência(s) encontrada(s) no .docx base):")
-        for alerta in alertas_cnpj:
-            print(f"      • {alerta}")
-            acoes_manuais.append(f"[{tipo_lista}] Corrigir no Word base -> {alerta}")
+    # Auditoria + correção assistida de CNPJs fora do padrão e empresas duplicadas
+    mapa_tabelas, mapa_empresa_tabela, houve_correcao_base, acoes_manuais = auditar_e_corrigir_base_word(doc, tipo_lista)
 
     # Verifica se há novidades reais do DOU ainda não aplicadas neste Word
     novos_pendentes = []
@@ -966,7 +1281,10 @@ def processar_documento(caminho_docx, tipo_lista, registros, caducidades, cancel
         cnpj_limpo = limpar_numeros(reg["cnpj"])
         if cnpj_limpo in mapa_tabelas:
             proc_limpo = limpar_numeros(reg["processo"])
-            ja_existe = any(proc_limpo == limpar_numeros(r.cells[-1].text) for r in mapa_tabelas[cnpj_limpo].rows[1:])
+            ja_existe = any(
+                r.cells and proc_limpo == limpar_numeros(r.cells[-1].text)
+                for r in mapa_tabelas[cnpj_limpo].rows[1:]
+            )
             if not ja_existe:
                 novos_pendentes.append(reg)
 
@@ -976,7 +1294,7 @@ def processar_documento(caminho_docx, tipo_lista, registros, caducidades, cancel
         if cnpj_limpo in mapa_tabelas:
             proc_limpo = limpar_numeros(cad["processo"])
             for r in mapa_tabelas[cnpj_limpo].rows[1:]:
-                if proc_limpo == limpar_numeros(r.cells[-1].text) and "Cancelado por caducidade" not in r.cells[0].text:
+                if r.cells and proc_limpo == limpar_numeros(r.cells[-1].text) and "Cancelado por caducidade" not in r.cells[0].text:
                     cads_pendentes.append(cad)
 
     cancs_pendentes = []
@@ -984,7 +1302,7 @@ def processar_documento(caminho_docx, tipo_lista, registros, caducidades, cancel
         cnpj_limpo = limpar_numeros(canc["cnpj"])
         if cnpj_limpo in mapa_tabelas:
             proc_limpo = limpar_numeros(canc["processo"])
-            if any(proc_limpo == limpar_numeros(r.cells[-1].text) for r in mapa_tabelas[cnpj_limpo].rows[1:]):
+            if any(r.cells and proc_limpo == limpar_numeros(r.cells[-1].text) for r in mapa_tabelas[cnpj_limpo].rows[1:]):
                 cancs_pendentes.append(canc)
 
     # Remoção assistida de caducidades cujo prazo de 30 dias já expirou
@@ -995,7 +1313,12 @@ def processar_documento(caminho_docx, tipo_lista, registros, caducidades, cancel
 
     cabecalho_ok = cabecalho_ja_padronizado_e_atualizado(doc, data_hoje)
     houve_alteracao_word = bool(
-        novos_pendentes or cads_pendentes or cancs_pendentes or qtd_vencidos_removidos > 0 or not cabecalho_ok
+        houve_correcao_base
+        or novos_pendentes
+        or cads_pendentes
+        or cancs_pendentes
+        or qtd_vencidos_removidos > 0
+        or not cabecalho_ok
     )
 
     data_str = data_hoje.strftime("%Y-%m-%d")
@@ -1062,7 +1385,7 @@ def processar_documento(caminho_docx, tipo_lista, registros, caducidades, cancel
     # 1. Salva o Word preservando as marcações amarelas internas
     caminho_word_out = os.path.join(PASTA_SAIDA, f"{nome_base}.docx")
     doc.save(caminho_word_out)
-    print(f"  [✔] Novo Word salvo (mantendo destaques internos): {caminho_word_out}")
+    print(f"  [✔] Novo Word salvo (com correções e destaques internos): {caminho_word_out}")
 
     # 2. Gera o PDF a partir de uma cópia limpa (SEM nenhuma marcação amarela)
     try:
@@ -1130,7 +1453,7 @@ def main():
             print(f"         Leia-se:    {ret['leia_marca']} | Proc: {ret['leia_proc']}")
 
     # ETAPA 2: Atualização dos 2 documentos Word e geração dos PDFs limpos
-    print("\n[ETAPA 2/5] Verificando e atualizando os documentos Word...")
+    print("\n[ETAPA 2/5] Verificando, auditando e atualizando os documentos Word...")
     pend_cig, man_cig = processar_documento(
         docx_cigarros, "CIGARROS",
         [r for r in registros if r["destino"] == "CIGARROS"],
