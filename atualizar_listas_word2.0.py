@@ -895,6 +895,141 @@ def padronizar_paginacao_documento(doc, blocos=None):
     return ajustes
 
 
+
+def _obter_left_indent_numeracao(doc, num_id):
+    """Retorna o w:left (em twips) do nível 0 da numeração associada ao numId, ou 0."""
+    if not num_id:
+        return 0
+    try:
+        num_part = doc.part.numbering_part
+        if num_part is None:
+            return 0
+        root = num_part.element
+        abs_id = None
+        for num in root.xpath('.//*[local-name()="num"]'):
+            if num.get(qn('w:numId')) == str(num_id):
+                ab = num.find(qn('w:abstractNumId'))
+                if ab is not None:
+                    abs_id = ab.get(qn('w:val'))
+                break
+        if not abs_id:
+            return 0
+        for an in root.xpath('.//*[local-name()="abstractNum"]'):
+            if an.get(qn('w:abstractNumId')) == str(abs_id):
+                lvl0 = an.xpath('./*[local-name()="lvl"][@*[local-name()="ilvl"]="0"]')
+                if lvl0:
+                    ind = lvl0[0].find('.//' + qn('w:ind'))
+                    if ind is not None and (ind.get(qn('w:left')) or '').isdigit():
+                        return int(ind.get(qn('w:left')))
+                break
+    except Exception:
+        pass
+    return 0
+
+
+def padronizar_alinhamento_titulos_empresas(doc, blocos=None):
+    """
+    Corrige desalinhamentos de recuo (<w:ind>) e tabulação (<w:tabs>) nos títulos das
+    empresas (ex.: item 10. QUALITY IN TABACOS e 11. SOUZA CRUZ na relação de Cigarros,
+    cuja numeração herda recuo de 4046 twips quando o parágrafo não tem <w:ind> explícito).
+    Usa o 1º título de empresa do documento como referência canônica.
+    """
+    if blocos is None:
+        blocos = mapear_blocos_empresas(doc)
+    if not blocos:
+        return 0
+
+    p0 = blocos[0]["paragrafo_titulo"]._p
+    ppr0 = p0.find(qn('w:pPr'))
+    if ppr0 is None:
+        return 0
+
+    np0 = ppr0.find(qn('w:numPr'))
+    nid0_el = np0.find(qn('w:numId')) if np0 is not None else None
+    num_id_padrao = nid0_el.get(qn('w:val')) if nid0_el is not None else None
+
+    ind_modelo = ppr0.find(qn('w:ind'))
+    tabs_modelo = ppr0.find(qn('w:tabs'))
+
+    left_numeracao = _obter_left_indent_numeracao(doc, num_id_padrao)
+
+    precisa_padronizar = left_numeracao >= 1500
+    if not precisa_padronizar:
+        for b in blocos:
+            ppr = b["paragrafo_titulo"]._p.find(qn('w:pPr'))
+            if ppr is None:
+                continue
+            ind = ppr.find(qn('w:ind'))
+            if ind is not None and (ind.get(qn('w:left')) or '').isdigit() and int(ind.get(qn('w:left'))) >= 1500:
+                precisa_padronizar = True
+                break
+            tabs = ppr.find(qn('w:tabs'))
+            if tabs is not None:
+                for t in tabs:
+                    if t.get(qn('w:val')) == 'num' and (t.get(qn('w:pos')) or '').isdigit() and int(t.get(qn('w:pos'))) >= 1500:
+                        precisa_padronizar = True
+                        break
+            if precisa_padronizar:
+                break
+
+    if not precisa_padronizar or ind_modelo is None:
+        return 0
+
+    def _attrs_ind(el):
+        if el is None:
+            return None
+        return tuple(sorted((k, v) for k, v in el.attrib.items()))
+
+    def _attrs_tabs(el):
+        if el is None:
+            return None
+        return tuple(tuple(sorted((k, v) for k, v in child.attrib.items())) for child in el)
+
+    chave_ind_mod = _attrs_ind(ind_modelo)
+    chave_tabs_mod = _attrs_tabs(tabs_modelo)
+
+    ajustes = 0
+    for b in blocos:
+        p_el = b["paragrafo_titulo"]._p
+        ppr = p_el.find(qn('w:pPr'))
+        if ppr is None:
+            ppr = OxmlElement('w:pPr')
+            p_el.insert(0, ppr)
+
+        ind_atual = ppr.find(qn('w:ind'))
+        if _attrs_ind(ind_atual) != chave_ind_mod:
+            if ind_atual is not None:
+                ppr.remove(ind_atual)
+            novo_ind = copy.deepcopy(ind_modelo)
+            ref_el = ppr.find(qn('w:jc'))
+            if ref_el is None:
+                ref_el = ppr.find(qn('w:rPr'))
+            if ref_el is not None:
+                ppr.insert(list(ppr).index(ref_el), novo_ind)
+            else:
+                ppr.append(novo_ind)
+            ajustes += 1
+
+        if tabs_modelo is not None:
+            tabs_atual = ppr.find(qn('w:tabs'))
+            if _attrs_tabs(tabs_atual) != chave_tabs_mod:
+                if tabs_atual is not None:
+                    ppr.remove(tabs_atual)
+                novo_tabs = copy.deepcopy(tabs_modelo)
+                ref_el = None
+                for tag_ref in ('w:spacing', 'w:ind', 'w:jc', 'w:rPr'):
+                    ref_el = ppr.find(qn(tag_ref))
+                    if ref_el is not None:
+                        break
+                if ref_el is not None:
+                    ppr.insert(list(ppr).index(ref_el), novo_tabs)
+                else:
+                    ppr.append(novo_tabs)
+                ajustes += 1
+
+    return ajustes
+
+
 def unificar_numid_titulos(blocos, num_id_padrao):
     """Garante que todos os títulos de empresa no corpo usem o mesmo numId (1., 2., ..., N.)"""
     if not num_id_padrao:
@@ -1341,6 +1476,11 @@ def auditar_e_corrigir_base_word(doc, tipo_lista):
     if qtd_paginacao > 0:
         houve_correcao = True
         print(f"  [✔] Paginação padronizada (cabeçalhos MARCAS + endereços/CEP unidos sem quebras): {qtd_paginacao} ajuste(s).")
+
+    qtd_alinhamento = padronizar_alinhamento_titulos_empresas(doc, blocos_finais)
+    if qtd_alinhamento > 0:
+        houve_correcao = True
+        print(f"  [✔] Alinhamento de títulos de empresas padronizado (recuo e margem esquerda): {qtd_alinhamento} ajuste(s).")
     mapa_blocos_cnpj = {}
     mapa_blocos_tbl = {}
     for b in blocos_finais:
@@ -1994,6 +2134,7 @@ def processar_documento(caminho_docx, tipo_lista, registros, caducidades, cancel
 
     # 3.5 Garante paginação impecável também em novas empresas/linhas inseridas agora
     padronizar_paginacao_documento(doc)
+    padronizar_alinhamento_titulos_empresas(doc)
 
     # 4. Salva o Word com as marcações amarelas desta semana
     caminho_word_out = os.path.join(PASTA_SAIDA, f"{nome_base}.docx")
