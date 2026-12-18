@@ -50,6 +50,14 @@ def limpar_numeros(texto):
     return re.sub(r'\D', '', str(texto or ''))
 
 
+def chave_alfabetica(texto):
+    """Chave de ordenação alfabética em português (ignora acentos, caixa e pontuação)"""
+    txt = unicodedata.normalize('NFKD', str(texto or '')).encode('ascii', 'ignore').decode('ascii').upper()
+    txt = re.sub(r'^\d+\.\s*', '', txt)
+    txt = re.sub(r'[^A-Z0-9\s]', ' ', txt)
+    return re.sub(r'\s+', ' ', txt).strip()
+
+
 def formatar_cnpj(cnpj_digitos):
     """Formata 14 dígitos no padrão oficial XX.XXX.XXX/XXXX-XX"""
     d = limpar_numeros(cnpj_digitos)
@@ -436,8 +444,78 @@ def analisar_pdfs_dou():
 
 
 # ==============================================================================
-# 2. DESTAQUES AMARELOS (APENAS WORD), CORREÇÃO DE CNPJs, DUPLICATAS E PDF LIMPO
+# 2. DESTAQUES AMARELOS (APENAS WORD), ORDENAÇÃO ALFABÉTICA, CNPJs E PDF LIMPO
 # ==============================================================================
+
+def localizar_limites_toc(body):
+    """Retorna (children, idx_inicio_toc, idx_fim_toc) do índice EMPRESAS (campo TOC)"""
+    ch_list = list(body.iterchildren())
+    ini = fim = None
+    for i, ch in enumerate(ch_list):
+        flds = [f.get(qn('w:fldCharType')) for f in ch.xpath('.//*[local-name()="fldChar"]')]
+        if 'begin' in flds and ini is None:
+            instr = "".join(t.text or "" for t in ch.xpath('.//*[local-name()="instrText"]'))
+            if 'TOC' in instr.upper():
+                ini = i
+        elif 'end' in flds and ini is not None:
+            fim = i
+            break
+    return ch_list, ini, fim
+
+
+def extrair_runs_abertura_toc(p_el):
+    """Desanexa e retorna os runs de abertura do campo TOC (begin .. separate) do 1º item do índice"""
+    runs_campo = []
+    for child_r in list(p_el):
+        if child_r.tag == qn('w:r'):
+            runs_campo.append(child_r)
+            if child_r.xpath('.//*[local-name()="fldChar"][@*[local-name()="fldCharType"]="separate"]'):
+                break
+        elif child_r.tag == qn('w:hyperlink'):
+            break
+    tem_begin = any(r.xpath('.//*[local-name()="fldChar"][@*[local-name()="fldCharType"]="begin"]') for r in runs_campo)
+    tem_sep = any(r.xpath('.//*[local-name()="fldChar"][@*[local-name()="fldCharType"]="separate"]') for r in runs_campo)
+    if not (tem_begin and tem_sep):
+        return []
+    for r_el in runs_campo:
+        p_el.remove(r_el)
+    return runs_campo
+
+
+def inserir_runs_abertura_toc(p_el, runs_campo):
+    """Reinsere os runs de abertura do campo TOC (begin .. separate) no 1º parágrafo do índice"""
+    if not runs_campo:
+        return
+    insert_pos = 1 if (len(p_el) > 0 and p_el[0].tag == qn('w:pPr')) else 0
+    for r_el in reversed(runs_campo):
+        p_el.insert(insert_pos, r_el)
+
+
+def limpar_bookmarks_orfaos_entre_blocos(doc):
+    """Remove bookmarks não referenciados por hiperlinks que cruzem múltiplos elementos do corpo"""
+    body = doc.element.body
+    anchors_usados = {
+        h.get(qn('w:anchor'))
+        for h in doc.element.xpath('.//*[local-name()="hyperlink"]')
+        if h.get(qn('w:anchor'))
+    }
+    starts = {}
+    ends = {}
+    for idx, ch in enumerate(body.iterchildren()):
+        for b in ch.xpath('.//*[local-name()="bookmarkStart"]'):
+            starts[b.get(qn('w:id'))] = (idx, b.get(qn('w:name')), b)
+        for b in ch.xpath('.//*[local-name()="bookmarkEnd"]'):
+            ends[b.get(qn('w:id'))] = (idx, b)
+
+    for bid, (s_idx, bname, b_start) in starts.items():
+        e_info = ends.get(bid)
+        e_idx = e_info[0] if e_info else None
+        if e_idx != s_idx and bname not in anchors_usados:
+            if b_start.getparent() is not None:
+                b_start.getparent().remove(b_start)
+            if e_info and e_info[1].getparent() is not None:
+                e_info[1].getparent().remove(e_info[1])
+
 
 def aplicar_highlight_amarelo_no_elemento(elemento_xml):
     """
@@ -462,18 +540,7 @@ def aplicar_highlight_amarelo_no_elemento(elemento_xml):
 
 def destacar_empresa_no_indice(doc, bookmarks_empresa, nome_empresa):
     """Destaca em amarelo a entrada da empresa dentro do índice EMPRESAS (TOC)"""
-    body = doc.element.body
-    children = list(body.iterchildren())
-    toc_i = toc_f = None
-    for idx, ch in enumerate(children):
-        flds = [f.get(qn('w:fldCharType')) for f in ch.xpath('.//*[local-name()="fldChar"]')]
-        if 'begin' in flds and toc_i is None:
-            instr = "".join(t.text or "" for t in ch.xpath('.//*[local-name()="instrText"]'))
-            if 'TOC' in instr.upper():
-                toc_i = idx
-        elif 'end' in flds and toc_i is not None:
-            toc_f = idx
-            break
+    children, toc_i, toc_f = localizar_limites_toc(doc.element.body)
     if toc_i is None or toc_f is None:
         return 0
 
@@ -489,10 +556,10 @@ def destacar_empresa_no_indice(doc, bookmarks_empresa, nome_empresa):
             break
 
     if p_alvo is None and nome_empresa:
-        nome_norm = nome_empresa.upper()
+        nome_norm = chave_alfabetica(nome_empresa)
         for p_el in toc_paragrafos:
-            txt_p = "".join(t.text or "" for t in p_el.xpath('.//*[local-name()="t"]')).upper()
-            if nome_norm in txt_p:
+            txt_p = chave_alfabetica("".join(t.text or "" for t in p_el.xpath('.//*[local-name()="t"]')))
+            if nome_norm and nome_norm == txt_p:
                 p_alvo = p_el
                 break
 
@@ -577,10 +644,7 @@ def cabecalho_ja_padronizado_e_atualizado(doc, data_hoje):
 
 
 def atualizar_cabecalho_data(doc, data_hoje):
-    """
-    Atualiza '(ATUALIZADA EM DD DE MÊS DE AAAA)' mantendo Calibri 9pt Negrito
-    e retorna os elementos XML dos parágrafos atualizados para destaque no Word.
-    """
+    """Atualiza '(ATUALIZADA EM DD DE MÊS DE AAAA)' mantendo Calibri 9pt Negrito"""
     nova_data_txt = f"(ATUALIZADA EM {data_hoje.day:02d} DE {MESES_EXTENSO[data_hoje.month]} DE {data_hoje.year})"
     padrao = re.compile(r'\(ATUALIZADA EM \d{1,2} DE [A-ZÇ]+ DE \d{4}\)', re.IGNORECASE)
     atualizados = []
@@ -711,6 +775,393 @@ def mapear_blocos_empresas(doc):
     return blocos
 
 
+
+def _set_ppr_flag(p_el, tag_local, ativar=True):
+    """Define ou remove uma flag booleana OOXML (<w:keepNext/>, <w:keepLines/>) dentro de <w:pPr>"""
+    ppr = p_el.find(qn('w:pPr'))
+    if ppr is None:
+        if not ativar:
+            return False
+        ppr = OxmlElement('w:pPr')
+        p_el.insert(0, ppr)
+
+    el = ppr.find(qn(f'w:{tag_local}'))
+    if ativar:
+        if el is None:
+            el = OxmlElement(f'w:{tag_local}')
+            pstyle = ppr.find(qn('w:pStyle'))
+            pos = (list(ppr).index(pstyle) + 1) if pstyle is not None else 0
+            ppr.insert(pos, el)
+            return True
+        elif el.get(qn('w:val')) in ('0', 'false', 'off'):
+            el.attrib.pop(qn('w:val'), None)
+            return True
+        return False
+    else:
+        if el is not None:
+            ppr.remove(el)
+            return True
+        return False
+
+
+def _set_trpr_flag(tr_el, tag_local, ativar=True):
+    """Define ou remove uma flag OOXML (<w:tblHeader/>, <w:cantSplit/>) dentro de <w:trPr>"""
+    trpr = tr_el.find(qn('w:trPr'))
+    if trpr is None:
+        if not ativar:
+            return False
+        trpr = OxmlElement('w:trPr')
+        tr_el.insert(0, trpr)
+
+    el = trpr.find(qn(f'w:{tag_local}'))
+    if ativar:
+        if el is None:
+            el = OxmlElement(f'w:{tag_local}')
+            trpr.append(el)
+            return True
+        elif el.get(qn('w:val')) in ('0', 'false', 'off'):
+            el.attrib.pop(qn('w:val'), None)
+            return True
+        return False
+    else:
+        if el is not None:
+            trpr.remove(el)
+            return True
+        return False
+
+
+def padronizar_paginacao_documento(doc, blocos=None):
+    """
+    Aplica regras profissionais de paginação OOXML em todo o documento para garantir
+    que Word e PDF nunca quebrem blocos ou cabeçalhos de tabela entre páginas:
+    1. Bloco de identificação da empresa (Título + CNPJ + Endereço + Cidade/UF/CEP + Nota Judicial):
+       mantém todas as linhas juntas entre si e presas à tabela abaixo (<w:keepNext/> + <w:keepLines/>).
+    2. Linha de cabeçalho da tabela (MARCAS | TAMANHO | Nº PROCESSO):
+       - remove <w:tblHeader/> para NÃO repetir o cabeçalho MARCAS na continuação da mesma empresa;
+       - <w:keepNext/> nas células: nunca fica sozinha no fim da página sem o produto 1;
+       - <w:cantSplit/>: nunca se divide entre páginas.
+    3. Linhas de produtos (dados):
+       - <w:cantSplit/>: nenhum produto (com seu texto de recurso/caducidade) é cortado ao meio;
+       - sem <w:keepNext/> nas linhas de dados nem nos espaçadores pós-tabela, permitindo
+         quebra limpa entre produtos e entre empresas diferentes.
+    Retorna a quantidade de ajustes aplicados (0 se o documento já estiver 100% padronizado).
+    """
+    if blocos is None:
+        blocos = mapear_blocos_empresas(doc)
+
+    ajustes = 0
+    for b in blocos:
+        tbl_el = b["tabela"]._tbl
+        antes_da_tabela = True
+        for el in b["elementos_bloco"]:
+            if el == tbl_el:
+                antes_da_tabela = False
+                continue
+            if el.tag == qn('w:p'):
+                if antes_da_tabela:
+                    if _set_ppr_flag(el, 'keepNext', True):
+                        ajustes += 1
+                    if _set_ppr_flag(el, 'keepLines', True):
+                        ajustes += 1
+                else:
+                    # Espaçadores após a tabela não devem prender uma empresa na próxima
+                    if _set_ppr_flag(el, 'keepNext', False):
+                        ajustes += 1
+
+        trs = tbl_el.xpath('./*[local-name()="tr"]')
+        if trs:
+            # Linha 0 = cabeçalho MARCAS | TAMANHO | Nº PROCESSO (sem repetição nas páginas seguintes)
+            tr0 = trs[0]
+            if _set_trpr_flag(tr0, 'tblHeader', False):
+                ajustes += 1
+            if _set_trpr_flag(tr0, 'cantSplit', True):
+                ajustes += 1
+            for p_el in tr0.xpath('.//*[local-name()="p"]'):
+                if _set_ppr_flag(p_el, 'keepNext', True):
+                    ajustes += 1
+                if _set_ppr_flag(p_el, 'keepLines', True):
+                    ajustes += 1
+
+            # Linhas 1..N = produtos
+            for tr_dado in trs[1:]:
+                if _set_trpr_flag(tr_dado, 'tblHeader', False):
+                    ajustes += 1
+                if _set_trpr_flag(tr_dado, 'cantSplit', True):
+                    ajustes += 1
+                for p_el in tr_dado.xpath('.//*[local-name()="p"]'):
+                    if _set_ppr_flag(p_el, 'keepNext', False):
+                        ajustes += 1
+
+    return ajustes
+
+
+def unificar_numid_titulos(blocos, num_id_padrao):
+    """Garante que todos os títulos de empresa no corpo usem o mesmo numId (1., 2., ..., N.)"""
+    if not num_id_padrao:
+        return
+    for b in blocos:
+        np = b["paragrafo_titulo"]._p.find('.//' + qn('w:numPr'))
+        if np is not None:
+            nid_el = np.find(qn('w:numId'))
+            if nid_el is not None and nid_el.get(qn('w:val')) != num_id_padrao:
+                nid_el.set(qn('w:val'), num_id_padrao)
+
+
+def ordenar_empresas_alfabeticamente(doc):
+    """
+    Garante ordem alfabética rigorosa (ignorando acentos/pontuação) TANTO:
+    - no índice EMPRESAS das primeiras páginas (renumerando de 1. até N., mantendo hyperlinks e TOC),
+    - quanto nos blocos de empresas no decorrer do documento (unificando a numeração 1..N).
+    Retorna: (alterou, elementos_movidos_corpo, empresas_movidas_indice)
+    """
+    body = doc.element.body
+    blocos = mapear_blocos_empresas(doc)
+    if not blocos:
+        return False, [], []
+
+    np0 = blocos[0]["paragrafo_titulo"]._p.find('.//' + qn('w:numPr'))
+    nid0_el = np0.find(qn('w:numId')) if np0 is not None else None
+    num_id_padrao = nid0_el.get(qn('w:val')) if nid0_el is not None else None
+
+    blocos_ordenados = sorted(blocos, key=lambda b: chave_alfabetica(b["empresa"]))
+    body_precisa_ordenar = [b["empresa"] for b in blocos] != [b["empresa"] for b in blocos_ordenados]
+
+    numid_divergente = False
+    if num_id_padrao:
+        for b in blocos:
+            np = b["paragrafo_titulo"]._p.find('.//' + qn('w:numPr'))
+            nid_el = np.find(qn('w:numId')) if np is not None else None
+            if nid_el is not None and nid_el.get(qn('w:val')) != num_id_padrao:
+                numid_divergente = True
+                break
+
+    children, toc_i, toc_f = localizar_limites_toc(body)
+    toc_precisa_ordenar = False
+    if toc_i is not None and toc_f is not None:
+        toc_paragrafos = children[toc_i:toc_f]
+        nomes_toc_atuais = []
+        nums_toc_atuais = []
+        for p_el in toc_paragrafos:
+            txt_full = "".join(t.text or "" for t in p_el.xpath('.//*[local-name()="t"]')).strip()
+            m_num = re.match(r'^(\d+)\.', txt_full)
+            nums_toc_atuais.append(int(m_num.group(1)) if m_num else -1)
+            nomes_toc_atuais.append(re.sub(r'^\d+\.\s*', '', txt_full).strip())
+        nomes_toc_ord = sorted(nomes_toc_atuais, key=chave_alfabetica)
+        nums_esperados = list(range(1, len(toc_paragrafos) + 1))
+        if nomes_toc_atuais != nomes_toc_ord or nums_toc_atuais != nums_esperados:
+            toc_precisa_ordenar = True
+
+    if not body_precisa_ordenar and not toc_precisa_ordenar and not numid_divergente:
+        return False, [], []
+
+    elementos_movidos = []
+    empresas_movidas_indice = []
+
+    if body_precisa_ordenar:
+        limpar_bookmarks_orfaos_entre_blocos(doc)
+        pos_orig = {id(b["paragrafo_titulo"]._p): i for i, b in enumerate(blocos)}
+        for nova_pos, b in enumerate(blocos_ordenados):
+            if pos_orig[id(b["paragrafo_titulo"]._p)] != nova_pos:
+                elementos_movidos.append(b["paragrafo_titulo"]._p)
+                empresas_movidas_indice.append((tuple(b["bookmarks"]), b["empresa"]))
+
+        primeiro_el = blocos[0]["elementos_bloco"][0]
+        idx_insercao_body = list(body).index(primeiro_el)
+
+        for b in blocos:
+            for el in b["elementos_bloco"]:
+                if el.getparent() is not None:
+                    el.getparent().remove(el)
+
+        cursor = idx_insercao_body
+        for b in blocos_ordenados:
+            for el in b["elementos_bloco"]:
+                body.insert(cursor, el)
+                cursor += 1
+
+    unificar_numid_titulos(blocos_ordenados, num_id_padrao)
+
+    children, toc_i, toc_f = localizar_limites_toc(body)
+    if toc_i is not None and toc_f is not None:
+        toc_paragrafos = children[toc_i:toc_f]
+        if toc_paragrafos:
+            runs_abertura = extrair_runs_abertura_toc(toc_paragrafos[0])
+
+            def chave_toc(p_el):
+                txt = "".join(t.text or "" for t in p_el.xpath('.//*[local-name()="t"]')).strip()
+                return chave_alfabetica(re.sub(r'^\d+\.\s*', '', txt))
+
+            toc_ordenados = sorted(toc_paragrafos, key=chave_toc)
+
+            for p_el in toc_paragrafos:
+                if p_el.getparent() is not None:
+                    p_el.getparent().remove(p_el)
+
+            cursor = toc_i
+            for p_el in toc_ordenados:
+                body.insert(cursor, p_el)
+                cursor += 1
+
+            inserir_runs_abertura_toc(toc_ordenados[0], runs_abertura)
+
+            num = 1
+            for p_el in toc_ordenados:
+                for t_el in p_el.xpath('.//*[local-name()="t"]'):
+                    if t_el.text and re.match(r'^\s*\d+\.\s*$', t_el.text):
+                        t_el.text = f"{num}."
+                        num += 1
+                        break
+                    elif t_el.text and re.match(r'^\s*\d+\.\s+', t_el.text):
+                        t_el.text = re.sub(r'^\s*\d+\.', f'{num}.', t_el.text, count=1)
+                        num += 1
+                        break
+
+    return True, elementos_movidos, empresas_movidas_indice
+
+
+def inserir_empresa_nova_no_word(doc, nome_empresa, cnpj_formatado, end_linha1, end_linha2, marca_texto, processo, tamanho=None):
+    """
+    Cria um bloco completo para uma empresa nova (clonando um modelo limpo existente),
+    adiciona no corpo e no índice EMPRESAS com bookmark/hyperlink único e já organiza
+    TODO o documento (índice 1..N + corpo) em ordem alfabética.
+    Retorna: (novos_elementos_xml, novo_bookmark_name)
+    """
+    body = doc.element.body
+    blocos = mapear_blocos_empresas(doc)
+    if not blocos:
+        return [], None
+
+    bloco_modelo = None
+    for b in blocos:
+        tem_decisao = any(
+            "em atendimento" in "".join(t.text or "" for t in el.xpath('.//*[local-name()="t"]')).lower()
+            for el in b["elementos_bloco"]
+        )
+        if not tem_decisao:
+            bloco_modelo = b
+            break
+    if bloco_modelo is None:
+        bloco_modelo = blocos[0]
+
+    ids_existentes = [
+        int(b.get(qn('w:id')))
+        for b in doc.element.xpath('.//*[local-name()="bookmarkStart"]')
+        if (b.get(qn('w:id')) or '').isdigit()
+    ]
+    novo_bm_id = str((max(ids_existentes) + 1) if ids_existentes else 9000)
+    novo_bm_name = f"_TocAuto{novo_bm_id}"
+
+    p_titulo_novo = copy.deepcopy(bloco_modelo["paragrafo_titulo"]._p)
+    p_cnpj_novo = copy.deepcopy(bloco_modelo["paragrafo_cnpj"]._p)
+
+    els_modelo = bloco_modelo["elementos_bloco"]
+    idx_cnpj_mod = els_modelo.index(bloco_modelo["paragrafo_cnpj"]._p)
+    idx_tbl_mod = els_modelo.index(bloco_modelo["tabela"]._tbl)
+    p_end_mod = els_modelo[idx_cnpj_mod + 1] if (idx_cnpj_mod + 1 < idx_tbl_mod) else bloco_modelo["paragrafo_cnpj"]._p
+    p_end1_novo = copy.deepcopy(p_end_mod)
+    p_end2_novo = copy.deepcopy(p_end_mod)
+    tbl_nova = copy.deepcopy(bloco_modelo["tabela"]._tbl)
+    p_espaco = OxmlElement('w:p')
+
+    def limpar_bookmarks_el(el):
+        for tag in ('bookmarkStart', 'bookmarkEnd'):
+            for bm in el.xpath(f'.//*[local-name()="{tag}"]'):
+                if bm.getparent() is not None:
+                    bm.getparent().remove(bm)
+
+    def set_p_xml_text(p_el, texto):
+        runs = p_el.xpath('./*[local-name()="r"]')
+        if runs:
+            r0 = runs[0]
+            ts = r0.xpath('./*[local-name()="t"]')
+            if ts:
+                ts[0].text = texto
+                for t_extra in ts[1:]:
+                    r0.remove(t_extra)
+            else:
+                t_el = OxmlElement('w:t')
+                t_el.text = texto
+                r0.append(t_el)
+            for r_extra in runs[1:]:
+                p_el.remove(r_extra)
+        else:
+            r_el = OxmlElement('w:r')
+            t_el = OxmlElement('w:t')
+            t_el.text = texto
+            r_el.append(t_el)
+            p_el.append(r_el)
+
+    for el in (p_titulo_novo, p_cnpj_novo, p_end1_novo, p_end2_novo):
+        limpar_bookmarks_el(el)
+
+    set_p_xml_text(p_titulo_novo, nome_empresa.upper())
+    bm_start = OxmlElement('w:bookmarkStart')
+    bm_start.set(qn('w:id'), novo_bm_id)
+    bm_start.set(qn('w:name'), novo_bm_name)
+    bm_end = OxmlElement('w:bookmarkEnd')
+    bm_end.set(qn('w:id'), novo_bm_id)
+    insert_pos = 1 if (len(p_titulo_novo) > 0 and p_titulo_novo[0].tag == qn('w:pPr')) else 0
+    p_titulo_novo.insert(insert_pos, bm_start)
+    p_titulo_novo.append(bm_end)
+
+    set_p_xml_text(p_cnpj_novo, f"CNPJ: {cnpj_formatado}")
+    set_p_xml_text(p_end1_novo, end_linha1.upper())
+    set_p_xml_text(p_end2_novo, end_linha2.upper())
+
+    trs = tbl_nova.xpath('./*[local-name()="tr"]')
+    for tr_extra in trs[2:]:
+        tbl_nova.remove(tr_extra)
+    if len(trs) >= 2:
+        tcs = trs[1].xpath('./*[local-name()="tc"]')
+
+        def set_tc_text(tc_el, texto):
+            ps = tc_el.xpath('./*[local-name()="p"]')
+            for p_extra in ps[1:]:
+                tc_el.remove(p_extra)
+            if ps:
+                set_p_xml_text(ps[0], texto)
+
+        if len(tcs) >= 3 and tamanho is not None:
+            set_tc_text(tcs[0], marca_texto)
+            set_tc_text(tcs[1], tamanho)
+            set_tc_text(tcs[2], processo)
+        elif len(tcs) >= 2:
+            set_tc_text(tcs[0], marca_texto)
+            set_tc_text(tcs[-1], processo)
+
+    novos_elementos = [p_titulo_novo, p_cnpj_novo, p_end1_novo, p_end2_novo, tbl_nova, p_espaco]
+
+    sect_pr = body.find(qn('w:sectPr'))
+    pos_fim = list(body).index(sect_pr) if sect_pr is not None else len(body)
+    for idx_off, el in enumerate(novos_elementos):
+        body.insert(pos_fim + idx_off, el)
+
+    children, toc_i, toc_f = localizar_limites_toc(body)
+    if toc_i is not None and toc_f is not None and toc_f > toc_i:
+        p_toc_base = children[toc_i + 1] if (toc_f - toc_i) > 1 else children[toc_i]
+        p_toc_novo = copy.deepcopy(p_toc_base)
+        extrair_runs_abertura_toc(p_toc_novo)
+        hlinks = p_toc_novo.xpath('.//*[local-name()="hyperlink"]')
+        if hlinks:
+            hlinks[0].set(qn('w:anchor'), novo_bm_name)
+            ts = hlinks[0].xpath('.//*[local-name()="t"]')
+            num_achado = False
+            nome_definido = False
+            for t_el in ts:
+                if not num_achado and t_el.text and re.match(r'^\s*\d+\.\s*$', t_el.text):
+                    t_el.text = "999."
+                    num_achado = True
+                elif not nome_definido:
+                    t_el.text = nome_empresa.upper()
+                    nome_definido = True
+                else:
+                    t_el.text = ""
+        body.insert(toc_f, p_toc_novo)
+
+    ordenar_empresas_alfabeticamente(doc)
+    return [p_titulo_novo, p_cnpj_novo, p_end1_novo, p_end2_novo, tbl_nova], novo_bm_name
+
+
 def remover_bloco_e_atualizar_indice(doc, bloco):
     """
     Remove o bloco completo da empresa no corpo do documento E sua entrada no índice
@@ -723,21 +1174,7 @@ def remover_bloco_e_atualizar_indice(doc, bloco):
         if el.getparent() is not None:
             el.getparent().remove(el)
 
-    def localizar_limites_toc():
-        ch_list = list(body.iterchildren())
-        ini = fim = None
-        for i, ch in enumerate(ch_list):
-            flds = [f.get(qn('w:fldCharType')) for f in ch.xpath('.//*[local-name()="fldChar"]')]
-            if 'begin' in flds and ini is None:
-                instr = "".join(t.text or "" for t in ch.xpath('.//*[local-name()="instrText"]'))
-                if 'TOC' in instr.upper():
-                    ini = i
-            elif 'end' in flds and ini is not None:
-                fim = i
-                break
-        return ch_list, ini, fim
-
-    children, toc_i, toc_f = localizar_limites_toc()
+    children, toc_i, toc_f = localizar_limites_toc(body)
     if toc_i is None or toc_f is None:
         return True
 
@@ -753,30 +1190,20 @@ def remover_bloco_e_atualizar_indice(doc, bloco):
             break
 
     if p_remover is None:
-        nome_norm = bloco["empresa"].upper()
+        nome_norm = chave_alfabetica(bloco["empresa"])
         for p_el in reversed(toc_paragrafos):
-            txt_p = "".join(t.text or "" for t in p_el.xpath('.//*[local-name()="t"]')).upper()
-            if nome_norm in txt_p:
+            txt_p = chave_alfabetica("".join(t.text or "" for t in p_el.xpath('.//*[local-name()="t"]')))
+            if nome_norm and nome_norm == txt_p:
                 p_remover = p_el
                 break
 
     if p_remover is not None:
         if p_remover == toc_paragrafos[0] and len(toc_paragrafos) > 1:
-            prox_p = toc_paragrafos[1]
-            runs_campo = []
-            for child_r in list(p_remover):
-                if child_r.tag == qn('w:r'):
-                    runs_campo.append(child_r)
-                    if child_r.xpath('.//*[local-name()="fldChar"][@*[local-name()="fldCharType"]="separate"]'):
-                        break
-            insert_pos = 1 if (len(prox_p) > 0 and prox_p[0].tag == qn('w:pPr')) else 0
-            for r_el in reversed(runs_campo):
-                p_remover.remove(r_el)
-                prox_p.insert(insert_pos, r_el)
-
+            runs_abertura = extrair_runs_abertura_toc(p_remover)
+            inserir_runs_abertura_toc(toc_paragrafos[1], runs_abertura)
         p_remover.getparent().remove(p_remover)
 
-    children_atual, toc_i, toc_f = localizar_limites_toc()
+    children_atual, toc_i, toc_f = localizar_limites_toc(body)
     if toc_i is not None and toc_f is not None:
         num = 1
         for p_el in children_atual[toc_i:toc_f]:
@@ -795,10 +1222,10 @@ def remover_bloco_e_atualizar_indice(doc, bloco):
 
 def auditar_e_corrigir_base_word(doc, tipo_lista):
     """
-    Audita o .docx base e oferece correções assistidas (S/N) antes de gerar Word e PDF:
-    1. Formatação de CNPJ (XX.XXX.XXX/XXXX-XX) para CNPJs com 14 dígitos válidos.
-    2. Exclusão de empresas duplicadas (somente quando CNPJ, produtos e endereço coincidem).
-    Retorna também os elementos alterados para marcação amarela exclusiva no Word.
+    Audita o .docx base e aplica correções antes de gerar Word e PDF:
+    1. Padronização assistida de CNPJs (XX.XXX.XXX/XXXX-XX) para CNPJs válidos.
+    2. Exclusão assistida de empresas duplicadas (mesmo CNPJ, mesmos produtos e mesmo endereço).
+    3. Ordenação alfabética automática das empresas no índice (1..N) e no corpo do documento.
     """
     blocos = mapear_blocos_empresas(doc)
     houve_correcao = False
@@ -900,8 +1327,20 @@ def auditar_e_corrigir_base_word(doc, tipo_lista):
             print(f"      • {msg}")
             alertas_manuais.append(f"[{tipo_lista}] {msg}")
 
-    # Remapeia o documento atualizado após eventuais remoções
+    # Ordenação alfabética automática (índice 1..N + corpo do documento)
+    ordenou, els_movidos, emps_movidas = ordenar_empresas_alfabeticamente(doc)
+    if ordenou:
+        houve_correcao = True
+        elementos_destaque.extend(els_movidos)
+        empresas_destaque_indice.extend(emps_movidas)
+        print(f"  [✔] Ordem alfabética ajustada automaticamente no índice (1..N) e no corpo ({len(els_movidos)} empresa(s) reposicionada(s)).")
+
+    # Remapeia o documento atualizado e aplica regras de paginação (sem marcar em amarelo)
     blocos_finais = mapear_blocos_empresas(doc)
+    qtd_paginacao = padronizar_paginacao_documento(doc, blocos_finais)
+    if qtd_paginacao > 0:
+        houve_correcao = True
+        print(f"  [✔] Paginação padronizada (cabeçalhos MARCAS + endereços/CEP unidos sem quebras): {qtd_paginacao} ajuste(s).")
     mapa_blocos_cnpj = {}
     mapa_blocos_tbl = {}
     for b in blocos_finais:
@@ -930,7 +1369,7 @@ def inserir_linha_formatada(tabela, marca_texto, processo, tamanho=None):
     for idx, row in enumerate(tabela.rows[1:], start=1):
         if not row.cells:
             continue
-        if marca_texto.upper() < row.cells[0].text.strip().upper():
+        if chave_alfabetica(marca_texto) < chave_alfabetica(row.cells[0].text.strip()):
             idx_insercao = idx
             break
 
@@ -1257,7 +1696,7 @@ def atualizar_planilha_cancelamentos(todos_pendentes, data_hoje):
         for it in itens_tipo:
             por_empresa.setdefault(it["empresa"], []).append(it)
 
-        empresas_ordenadas = sorted(por_empresa.keys())
+        empresas_ordenadas = sorted(por_empresa.keys(), key=chave_alfabetica)
         ws.row_dimensions[4].height = 22
         ws.row_dimensions[5].height = 34
 
@@ -1348,7 +1787,7 @@ def processar_documento(caminho_docx, tipo_lista, registros, caducidades, cancel
 
     doc = Document(caminho_docx)
 
-    # Auditoria + correção assistida de CNPJs fora do padrão e empresas duplicadas
+    # Auditoria + correção assistida de CNPJs, duplicatas e ordenação alfabética (índice + corpo)
     (
         mapa_blocos_cnpj,
         mapa_blocos_tbl,
@@ -1360,6 +1799,7 @@ def processar_documento(caminho_docx, tipo_lista, registros, caducidades, cancel
 
     # Verifica se há novidades reais do DOU ainda não aplicadas neste Word
     novos_pendentes = []
+    empresas_novas_pendentes = []
     for reg in registros:
         cnpj_limpo = limpar_numeros(reg["cnpj"])
         if cnpj_limpo in mapa_blocos_cnpj:
@@ -1368,6 +1808,8 @@ def processar_documento(caminho_docx, tipo_lista, registros, caducidades, cancel
             ja_existe = any(r.cells and proc_limpo == limpar_numeros(r.cells[-1].text) for r in tab.rows[1:])
             if not ja_existe:
                 novos_pendentes.append(reg)
+        else:
+            empresas_novas_pendentes.append(reg)
 
     cads_pendentes = []
     for cad in caducidades:
@@ -1396,10 +1838,70 @@ def processar_documento(caminho_docx, tipo_lista, registros, caducidades, cancel
     elementos_destaque.extend(titulos_vencidos)
     empresas_destaque_indice.extend(emp_vencidos)
 
+    # Inserção assistida de EMPRESAS NOVAS já em ordem alfabética (índice + corpo)
+    empresas_inseridas_agora = 0
+    for reg in empresas_novas_pendentes:
+        cnpj_limpo = limpar_numeros(reg["cnpj"])
+        if cnpj_limpo in mapa_blocos_cnpj:
+            bloco_emp = mapa_blocos_cnpj[cnpj_limpo]
+            if tipo_lista == "CHARUTOS":
+                marca_final, tamanho = extrair_tamanho_charuto(reg["marca"])
+                ok, msg, nova_tr = inserir_linha_formatada(bloco_emp["tabela"], marca_final, reg["processo"], tamanho=tamanho)
+            else:
+                ok, msg, nova_tr = inserir_linha_formatada(bloco_emp["tabela"], reg["marca"], reg["processo"])
+            if ok and nova_tr is not None:
+                elementos_destaque.append(nova_tr)
+            continue
+
+        cnpj_fmt = formatar_cnpj(cnpj_limpo) if len(cnpj_limpo) == 14 else reg["cnpj"]
+        print(f"\n  [+] EMPRESA NOVA DETECTADA NO DOU ({tipo_lista}):")
+        print(f"      • Razão Social: {reg['empresa']}")
+        print(f"      • CNPJ:         {cnpj_fmt}")
+        print(f"      • Produto:      {reg['marca']} | Proc: {reg['processo']}")
+        resp = input("  [?] Deseja cadastrar esta empresa automaticamente em ORDEM ALFABÉTICA no Word e no índice? (S/N): ").strip().upper()
+        if resp in ("S", "SIM"):
+            end1 = input("      Digite o Logradouro/Número/Bairro (ou Enter para deixar marcador): ").strip()
+            end2 = input("      Digite a Cidade/UF e CEP (ou Enter para deixar marcador): ").strip()
+            if not end1:
+                end1 = "[INSERIR LOGRADOURO, NÚMERO - BAIRRO]"
+                acoes_manuais.append(f"[{tipo_lista}] Preencher endereço da empresa nova: {reg['empresa']} ({cnpj_fmt})")
+            if not end2:
+                end2 = "[INSERIR CIDADE/UF - CEP: 00.000-000]"
+                if not any(reg["empresa"] in am for am in acoes_manuais):
+                    acoes_manuais.append(f"[{tipo_lista}] Preencher Cidade/CEP da empresa nova: {reg['empresa']} ({cnpj_fmt})")
+
+            if tipo_lista == "CHARUTOS":
+                marca_final, tamanho = extrair_tamanho_charuto(reg["marca"])
+                els_novos, bm_novo = inserir_empresa_nova_no_word(
+                    doc, reg["empresa"], cnpj_fmt, end1, end2, marca_final, reg["processo"], tamanho=tamanho
+                )
+            else:
+                els_novos, bm_novo = inserir_empresa_nova_no_word(
+                    doc, reg["empresa"], cnpj_fmt, end1, end2, reg["marca"], reg["processo"]
+                )
+
+            if els_novos:
+                empresas_inseridas_agora += 1
+                elementos_destaque.extend(els_novos)
+                empresas_destaque_indice.append(((bm_novo,) if bm_novo else (), reg["empresa"]))
+                blocos_atualizados = mapear_blocos_empresas(doc)
+                mapa_blocos_cnpj = {}
+                mapa_blocos_tbl = {}
+                for b in blocos_atualizados:
+                    mapa_blocos_tbl[b["tabela"]._tbl] = b
+                    if b["cnpj_limpo"] not in mapa_blocos_cnpj:
+                        mapa_blocos_cnpj[b["cnpj_limpo"]] = b
+                print(f"  [✔] Empresa '{reg['empresa']}' inserida em ordem alfabética no índice e no corpo!")
+        else:
+            acoes_manuais.append(
+                f"[{tipo_lista}] EMPRESA NOVA sem cadastro no Word: {reg['empresa']} (CNPJ: {cnpj_fmt}) | Marca: {reg['marca']} | Proc: {reg['processo']}"
+            )
+
     cabecalho_ok = cabecalho_ja_padronizado_e_atualizado(doc, data_hoje)
     houve_alteracao_word = bool(
         houve_correcao_base
         or novos_pendentes
+        or empresas_inseridas_agora > 0
         or cads_pendentes
         or cancs_pendentes
         or qtd_vencidos_removidos > 0
@@ -1412,7 +1914,7 @@ def processar_documento(caminho_docx, tipo_lista, registros, caducidades, cancel
     caminho_pdf_out = os.path.join(PASTA_SAIDA, f"{nome_base}.pdf")
 
     if not houve_alteracao_word:
-        print(f"  [✔] STATUS: O arquivo Word JÁ ESTÁ ATUALIZADO ({data_hoje.strftime('%d/%m/%Y')}), sem alterações pendentes.")
+        print(f"  [✔] STATUS: O arquivo Word JÁ ESTÁ ATUALIZADO ({data_hoje.strftime('%d/%m/%Y')}), em ordem alfabética e sem alterações pendentes.")
         print(f"  [i] Nenhum novo arquivo .docx foi gerado.")
         resp = input(f"  [?] Deseja gerar o arquivo PDF limpo ({nome_base}.pdf) agora? (S/N): ").strip().upper()
         if resp in ("S", "SIM"):
@@ -1434,14 +1936,8 @@ def processar_documento(caminho_docx, tipo_lista, registros, caducidades, cancel
         elementos_destaque.extend(paragrafos_cab)
         print(f"  [✔] Cabeçalho atualizado e padronizado (Calibri 9pt Negrito): {data_hoje.strftime('%d/%m/%Y')}.")
 
-    for reg in registros:
+    for reg in novos_pendentes:
         cnpj_limpo = limpar_numeros(reg["cnpj"])
-        if cnpj_limpo not in mapa_blocos_cnpj:
-            msg_manual = f"[{tipo_lista}] EMPRESA NOVA sem cadastro no Word: {reg['empresa']} (CNPJ: {reg['cnpj']}) | Marca: {reg['marca']} | Proc: {reg['processo']}"
-            acoes_manuais.append(msg_manual)
-            print(f"  [!] AÇÃO MANUAL NECESSÁRIA: Empresa nova '{reg['empresa']}' não está no Word.")
-            continue
-
         bloco_emp = mapa_blocos_cnpj[cnpj_limpo]
         tabela = bloco_emp["tabela"]
         if tipo_lista == "CHARUTOS":
@@ -1483,21 +1979,23 @@ def processar_documento(caminho_docx, tipo_lista, registros, caducidades, cancel
             acoes_manuais.append(f"[{tipo_lista}] {canc['empresa']} ficou SEM MARCAS após cancelamento 6011 — remover bloco e índice!")
         print(f"  [{'-' if ok else '='}] Cancelamento 6011 ({msg}): {canc['marca']} [{canc['empresa']}]")
 
-    # --- MARCAÇÃO AMARELA EXCLUSIVA NO WORD (SOMENTE ALTERAÇÕES DESTA EXECUÇÃO) ---
-    # 1. Remove destaques antigos da versão anterior para não misturar edições
+    # --- MARCAÇÃO AMARELA RENOVÁVEL EXCLUSIVA NO WORD (SOMENTE ALTERAÇÕES DESTA EXECUÇÃO) ---
+    # 1. Zera 100% dos destaques antigos para nunca acumular entre semanas
     remover_marcacoes_amarelas_xml(doc)
 
-    # 2. Aplica amarelo em tudo o que foi adicionado/alterado agora
+    # 2. Aplica amarelo em tudo o que foi adicionado/alterado/corrigido nesta execução
     qtd_destaques_word = 0
     for el_xml in elementos_destaque:
         qtd_destaques_word += aplicar_highlight_amarelo_no_elemento(el_xml)
 
-    # 3. Destaca no índice EMPRESAS cada empresa modificada nesta execução
-    empresas_unicas = set(empresas_destaque_indice)
-    for bms, nome_emp in empresas_unicas:
+    # 3. Destaca no índice EMPRESAS cada empresa modificada/inserida/reposicionada agora
+    for bms, nome_emp in set(empresas_destaque_indice):
         qtd_destaques_word += destacar_empresa_no_indice(doc, bms, nome_emp)
 
-    # 4. Salva o Word com as alterações marcadas em amarelo
+    # 3.5 Garante paginação impecável também em novas empresas/linhas inseridas agora
+    padronizar_paginacao_documento(doc)
+
+    # 4. Salva o Word com as marcações amarelas desta semana
     caminho_word_out = os.path.join(PASTA_SAIDA, f"{nome_base}.docx")
     doc.save(caminho_word_out)
     print(f"  [✔] Novo Word salvo ({qtd_destaques_word} trecho(s) alterado(s) marcado(s) em amarelo): {caminho_word_out}")
@@ -1567,7 +2065,7 @@ def main():
             print(f"         Leia-se:    {ret['leia_marca']} | Proc: {ret['leia_proc']}")
 
     # ETAPA 2: Atualização dos 2 documentos Word e geração dos PDFs limpos
-    print("\n[ETAPA 2/5] Verificando, auditando e atualizando os documentos Word...")
+    print("\n[ETAPA 2/5] Verificando, auditando, ordenando e atualizando os documentos Word...")
     pend_cig, man_cig = processar_documento(
         docx_cigarros, "CIGARROS",
         [r for r in registros if r["destino"] == "CIGARROS"],
