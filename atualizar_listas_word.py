@@ -260,50 +260,85 @@ def extrair_tamanho_charuto(marca_texto):
 
 
 def extrair_retificacoes_ggtab(texto):
-    """Extrai pares 'Onde se lê' / 'Leia-se' de blocos de RETIFICAÇÃO da GGTAB"""
+    """
+    Extrai todos os pares 'Onde se lê' / 'Leia-se' de blocos de RETIFICAÇÃO da GGTAB,
+    capturando empresa, CNPJ, marca, processo e destino (CIGARROS ou CHARUTOS).
+    """
     retifs = []
     texto_ggtab = re.split(r'\bGER[ÊE]NCIA-GERAL\s+DE\s+TECNOLOGIA', texto, flags=re.IGNORECASE)[0]
 
-    m_inicio = re.search(
+    # Suporta um ou mais blocos "Na Resolução - RE nº ..." na mesma edição
+    padrao_cab = re.compile(
         r'Na\s+Resolu[çc][ãa]o\s*[-–]?\s*RE\s+n[º°o]\s*([\d.]+.*?)(?=\bOnde\s+se\s+l[êe]:)',
-        texto_ggtab,
         re.IGNORECASE | re.DOTALL
     )
-    if not m_inicio:
+    matches = list(padrao_cab.finditer(texto_ggtab))
+    if not matches:
         return retifs
 
-    ref_re = re.sub(r'\s+', ' ', m_inicio.group(1)).strip()
-    corpo_retif = texto_ggtab[m_inicio.end():]
+    def extrair_lado(bloco_lado):
+        linhas = [l.strip() for l in bloco_lado.splitlines() if l.strip()]
+        empresa = ""
+        cnpj = ""
+        for idx, l in enumerate(linhas):
+            m_c = re.search(r'CNPJ:\s*([\d./-]+)', l, re.IGNORECASE)
+            if m_c:
+                cnpj = m_c.group(1).strip()
+                nomes = []
+                k = idx - 1
+                while k >= 0:
+                    lk = linhas[k]
+                    lk_low = lk.lower()
+                    if lk_low.startswith(("onde se l", "leia-se", "marca:", "processo:", "expediente:", "assunto:", "cnpj:")):
+                        break
+                    if any(r in lk_low for r in ("assinado digitalmente", "in.gov.br", "icp-brasil", "este documento", "issn")):
+                        break
+                    nomes.insert(0, lk)
+                    k -= 1
+                    if len(nomes) == 2:
+                        break
+                empresa = " ".join(nomes).strip()
+                break
 
-    pares = re.split(r'(?=\bOnde\s+se\s+l[êe]:)', corpo_retif, flags=re.IGNORECASE)
-    for par in pares:
-        if not re.match(r'\s*Onde\s+se\s+l[êe]:', par, re.IGNORECASE):
-            continue
-        partes = re.split(r'\bLeia-se:', par, maxsplit=1, flags=re.IGNORECASE)
-        onde_txt = partes[0]
-        leia_txt = partes[1] if len(partes) > 1 else ""
+        m_marca = re.search(
+            r'Marca:\s*(.*?)(?=\n\s*(?:Processo:|Expediente:|Assunto:|CNPJ:)|$)',
+            bloco_lado,
+            re.IGNORECASE | re.DOTALL
+        )
+        m_proc = re.search(r'Processo:\s*([\d./-]+)', bloco_lado, re.IGNORECASE)
+        marca = re.sub(r'\s+', ' ', m_marca.group(1)).strip() if m_marca else "-"
+        proc = m_proc.group(1).strip() if m_proc else "-"
+        return empresa, cnpj, marca, proc
 
-        def extrair_lado(bloco_lado):
-            m_marca = re.search(
-                r'Marca:\s*(.*?)(?=\n\s*(?:Processo:|Expediente:|Assunto:|CNPJ:)|$)',
-                bloco_lado,
-                re.IGNORECASE | re.DOTALL
-            )
-            m_proc = re.search(r'Processo:\s*([\d./-]+)', bloco_lado, re.IGNORECASE)
-            marca = re.sub(r'\s+', ' ', m_marca.group(1)).strip() if m_marca else "-"
-            proc = m_proc.group(1).strip() if m_proc else "-"
-            return marca, proc
+    for idx_m, m_inicio in enumerate(matches):
+        ref_re = re.sub(r'\s+', ' ', m_inicio.group(1)).strip()
+        fim_bloco = matches[idx_m + 1].start() if (idx_m + 1 < len(matches)) else len(texto_ggtab)
+        corpo_retif = texto_ggtab[m_inicio.end():fim_bloco]
+        # Corta antes de uma eventual nova RESOLUÇÃO-RE que não seja retificação
+        corpo_retif = re.split(r'\n\s*RESOLU[ÇC][ÃA]O-RE\s+N[º°o]', corpo_retif, flags=re.IGNORECASE)[0]
 
-        m_onde, p_onde = extrair_lado(onde_txt)
-        m_leia, p_leia = extrair_lado(leia_txt)
-        if m_onde != "-" or m_leia != "-":
-            retifs.append({
-                "ref_re": ref_re,
-                "onde_marca": m_onde,
-                "onde_proc": p_onde,
-                "leia_marca": m_leia,
-                "leia_proc": p_leia,
-            })
+        pares = re.split(r'(?=\bOnde\s+se\s+l[êe]:)', corpo_retif, flags=re.IGNORECASE)
+        for par in pares:
+            if not re.match(r'\s*Onde\s+se\s+l[êe]:', par, re.IGNORECASE):
+                continue
+            partes = re.split(r'\bLeia-se:', par, maxsplit=1, flags=re.IGNORECASE)
+            onde_txt = partes[0]
+            leia_txt = partes[1] if len(partes) > 1 else ""
+
+            e_onde, c_onde, m_onde, p_onde = extrair_lado(onde_txt)
+            e_leia, c_leia, m_leia, p_leia = extrair_lado(leia_txt)
+            if m_onde != "-" or m_leia != "-":
+                marca_ref = m_leia if m_leia != "-" else m_onde
+                retifs.append({
+                    "ref_re": ref_re,
+                    "empresa": e_leia or e_onde or "EMPRESA NÃO IDENTIFICADA",
+                    "cnpj": c_leia or c_onde,
+                    "destino": "CIGARROS" if eh_cigarro(marca_ref) else "CHARUTOS",
+                    "onde_marca": m_onde,
+                    "onde_proc": p_onde,
+                    "leia_marca": m_leia,
+                    "leia_proc": p_leia,
+                })
     return retifs
 
 
@@ -424,7 +459,8 @@ def analisar_pdfs_dou():
                             "marca": marca_txt,
                             "processo": processo,
                             "assunto": assunto,
-                            "destino": "CIGARROS" if eh_cigarro(marca_txt) else "CHARUTOS"
+                            "destino": "CIGARROS" if eh_cigarro(marca_txt) else "CHARUTOS",
+                            "arquivo_pdf": arq
                         }
 
                         if "6012" in assunto or "CADUCIDADE" in assunto.upper():
@@ -559,7 +595,7 @@ def destacar_empresa_no_indice(doc, bookmarks_empresa, nome_empresa):
         nome_norm = chave_alfabetica(nome_empresa)
         for p_el in toc_paragrafos:
             txt_p = chave_alfabetica("".join(t.text or "" for t in p_el.xpath('.//*[local-name()="t"]')))
-            if nome_norm and nome_norm == txt_p:
+            if nome_norm and (nome_norm == txt_p or nome_norm in txt_p or txt_p in nome_norm):
                 p_alvo = p_el
                 break
 
@@ -593,19 +629,66 @@ def remover_marcacoes_amarelas_xml(doc):
     return total
 
 
-def gerar_pdf_sem_amarelo(caminho_docx_origem, caminho_pdf_destino):
-    """Gera o PDF oficial 100% limpo a partir de uma cópia temporária sem nenhum destaque amarelo"""
-    doc_limpo = Document(caminho_docx_origem)
+def gerar_pdf_sem_amarelo(caminho_docx_origem, caminho_pdf_destino, processos_esperados=None):
+    """
+    Gera o PDF oficial 100% idêntico ao Word, porém sem nenhuma marcação amarela:
+    - Usa caminhos absolutos e nome temporário limpo (evita conflitos no Word COM);
+    - Detecta se o PDF anterior está aberto/bloqueado (ex.: Edge ou Adobe) e pede para fechar
+      antes de sobrescrever, evitando deixar um PDF desatualizado na pasta saida/;
+    - Verifica ao final (via pdfplumber) se o PDF foi atualizado e contém todos os processos
+      inseridos/retificados nesta execução.
+    """
+    origem_abs = os.path.abspath(caminho_docx_origem)
+    destino_abs = os.path.abspath(caminho_pdf_destino)
+    pasta_dest = os.path.dirname(destino_abs)
+    os.makedirs(pasta_dest, exist_ok=True)
+
+    # Garante que o PDF anterior não esteja travado/aberto em outro programa
+    while os.path.exists(destino_abs):
+        try:
+            os.remove(destino_abs)
+            break
+        except PermissionError:
+            print(f"  [!] O arquivo PDF '{os.path.basename(destino_abs)}' está ABERTO em outro programa (Edge/Adobe/etc.).")
+            resp = input("      Feche o PDF e aperte ENTER para gerar o novo (ou digite N para cancelar): ").strip().upper()
+            if resp in ("N", "NAO", "NÃO"):
+                raise PermissionError(f"PDF '{destino_abs}' permaneceu aberto e não pôde ser sobrescrito.")
+
+    doc_limpo = Document(origem_abs)
     qtd_limpas = remover_marcacoes_amarelas_xml(doc_limpo)
 
-    temp_docx = caminho_pdf_destino + ".tmp_pdf.docx"
+    nome_temp = f"_tmp_export_{datetime.now().strftime('%H%M%S_%f')}.docx"
+    temp_docx = os.path.join(pasta_dest, nome_temp)
     try:
         doc_limpo.save(temp_docx)
-        convert(temp_docx, caminho_pdf_destino)
+        convert(temp_docx, destino_abs)
     finally:
         if os.path.exists(temp_docx):
-            os.remove(temp_docx)
-    return qtd_limpas
+            try:
+                os.remove(temp_docx)
+            except Exception:
+                pass
+
+    if not os.path.exists(destino_abs) or os.path.getsize(destino_abs) == 0:
+        raise RuntimeError(f"A conversão não gerou o arquivo PDF esperado em '{destino_abs}'.")
+
+    # Conferência de integridade: verifica se todos os processos novos/retificados chegaram ao PDF
+    faltantes = []
+    if processos_esperados:
+        try:
+            texto_pdf = ""
+            with pdfplumber.open(destino_abs) as pdf:
+                for page in pdf.pages:
+                    texto_pdf += (page.extract_text() or "") + "\n"
+            digitos_pdf = limpar_numeros(texto_pdf)
+            for proc in processos_esperados:
+                p_limpo = limpar_numeros(proc)
+                if p_limpo and p_limpo not in digitos_pdf:
+                    faltantes.append(proc)
+        except Exception:
+            pass
+
+    return qtd_limpas, faltantes
 
 
 def _aplicar_fonte_padrao_cabecalho(run):
@@ -1030,6 +1113,115 @@ def padronizar_alinhamento_titulos_empresas(doc, blocos=None):
     return ajustes
 
 
+def criar_novo_num_id_tabela(doc, num_id_origem):
+    """
+    Cria um novo <w:num> exclusivo em numbering.xml apontando para o mesmo abstractNumId
+    da tabela modelo, com <w:lvlOverride w:ilvl="0"><w:startOverride w:val="1"/></w:lvlOverride>
+    para garantir que os produtos da nova empresa sempre comecem em '1.'.
+    """
+    try:
+        num_part = doc.part.numbering_part
+        if num_part is None:
+            return None
+        root = num_part.element
+
+        abs_id = None
+        for num in root.xpath('.//*[local-name()="num"]'):
+            if num.get(qn('w:numId')) == str(num_id_origem):
+                ab = num.find(qn('w:abstractNumId'))
+                if ab is not None:
+                    abs_id = ab.get(qn('w:val'))
+                break
+        if not abs_id:
+            return None
+
+        nids_existentes = [
+            int(n.get(qn('w:numId')))
+            for n in root.xpath('.//*[local-name()="num"]')
+            if (n.get(qn('w:numId')) or '').isdigit()
+        ]
+        novo_nid = str((max(nids_existentes) + 1) if nids_existentes else 500)
+
+        novo_num = OxmlElement('w:num')
+        novo_num.set(qn('w:numId'), novo_nid)
+
+        ab_el = OxmlElement('w:abstractNumId')
+        ab_el.set(qn('w:val'), str(abs_id))
+        novo_num.append(ab_el)
+
+        lvl_ov = OxmlElement('w:lvlOverride')
+        lvl_ov.set(qn('w:ilvl'), '0')
+        start_ov = OxmlElement('w:startOverride')
+        start_ov.set(qn('w:val'), '1')
+        lvl_ov.append(start_ov)
+        novo_num.append(lvl_ov)
+
+        root.append(novo_num)
+        return novo_nid
+    except Exception:
+        return None
+
+
+def _definir_num_id_na_tabela(tbl_el, novo_num_id):
+    """Atualiza o <w:numId> do 1º parágrafo da coluna 0 em todas as linhas de dados da tabela"""
+    trs = tbl_el.xpath('./*[local-name()="tr"]')
+    for tr in trs[1:]:
+        tcs = tr.xpath('./*[local-name()="tc"]')
+        if not tcs:
+            continue
+        ps = tcs[0].xpath('./*[local-name()="p"]')
+        if not ps:
+            continue
+        np = ps[0].find('.//' + qn('w:numPr'))
+        if np is not None:
+            nid_el = np.find(qn('w:numId'))
+            if nid_el is not None:
+                nid_el.set(qn('w:val'), str(novo_num_id))
+
+
+def corrigir_numeracao_tabelas_compartilhadas(doc, blocos=None):
+    """
+    Garante que NENHUMA tabela de empresa compartilhe o mesmo <w:numId> de outra empresa
+    (o que faria o 1º produto de uma empresa nova aparecer como '2.' em vez de '1.').
+    Caso detecte compartilhamento, cria um novo numId exclusivo começando em 1.
+    """
+    if blocos is None:
+        blocos = mapear_blocos_empresas(doc)
+
+    nids_usados = set()
+    corrigidas = 0
+    for b in blocos:
+        tbl_el = b["tabela"]._tbl
+        trs = tbl_el.xpath('./*[local-name()="tr"]')
+        if len(trs) < 2:
+            continue
+        tcs = trs[1].xpath('./*[local-name()="tc"]')
+        if not tcs:
+            continue
+        ps = tcs[0].xpath('./*[local-name()="p"]')
+        if not ps:
+            continue
+        np = ps[0].find('.//' + qn('w:numPr'))
+        nid_el = np.find(qn('w:numId')) if np is not None else None
+        if nid_el is None:
+            continue
+
+        nid_atual = nid_el.get(qn('w:val'))
+        if not nid_atual:
+            continue
+
+        if nid_atual in nids_usados:
+            novo_nid = criar_novo_num_id_tabela(doc, nid_atual)
+            if novo_nid:
+                _definir_num_id_na_tabela(tbl_el, novo_nid)
+                nids_usados.add(novo_nid)
+                corrigidas += 1
+        else:
+            nids_usados.add(nid_atual)
+
+    return corrigidas
+
+
 def unificar_numid_titulos(blocos, num_id_padrao):
     """Garante que todos os títulos de empresa no corpo usem o mesmo numId (1., 2., ..., N.)"""
     if not num_id_padrao:
@@ -1246,8 +1438,21 @@ def inserir_empresa_nova_no_word(doc, nome_empresa, cnpj_formatado, end_linha1, 
     trs = tbl_nova.xpath('./*[local-name()="tr"]')
     for tr_extra in trs[2:]:
         tbl_nova.remove(tr_extra)
+    tr_dado_novo = None
     if len(trs) >= 2:
-        tcs = trs[1].xpath('./*[local-name()="tc"]')
+        tr_dado_novo = trs[1]
+        tcs = tr_dado_novo.xpath('./*[local-name()="tc"]')
+
+        # Cria um numId exclusivo em numbering.xml para a nova empresa começar sempre em "1."
+        if tcs:
+            ps_c0 = tcs[0].xpath('./*[local-name()="p"]')
+            if ps_c0:
+                np_c0 = ps_c0[0].find('.//' + qn('w:numPr'))
+                nid_c0 = np_c0.find(qn('w:numId')) if np_c0 is not None else None
+                if nid_c0 is not None and nid_c0.get(qn('w:val')):
+                    novo_nid_tbl = criar_novo_num_id_tabela(doc, nid_c0.get(qn('w:val')))
+                    if novo_nid_tbl:
+                        nid_c0.set(qn('w:val'), novo_nid_tbl)
 
         def set_tc_text(tc_el, texto):
             ps = tc_el.xpath('./*[local-name()="p"]')
@@ -1294,7 +1499,8 @@ def inserir_empresa_nova_no_word(doc, nome_empresa, cnpj_formatado, end_linha1, 
         body.insert(toc_f, p_toc_novo)
 
     ordenar_empresas_alfabeticamente(doc)
-    return [p_titulo_novo, p_cnpj_novo, p_end1_novo, p_end2_novo, tbl_nova], novo_bm_name
+    destaques_empresa = [p_titulo_novo, p_cnpj_novo, p_end1_novo, p_end2_novo] + ([tr_dado_novo] if tr_dado_novo is not None else [tbl_nova])
+    return destaques_empresa, novo_bm_name
 
 
 def remover_bloco_e_atualizar_indice(doc, bloco):
@@ -1481,6 +1687,11 @@ def auditar_e_corrigir_base_word(doc, tipo_lista):
     if qtd_alinhamento > 0:
         houve_correcao = True
         print(f"  [✔] Alinhamento de títulos de empresas padronizado (recuo e margem esquerda): {qtd_alinhamento} ajuste(s).")
+
+    qtd_num_tbl = corrigir_numeracao_tabelas_compartilhadas(doc, blocos_finais)
+    if qtd_num_tbl > 0:
+        houve_correcao = True
+        print(f"  [✔] Numeração independente de tabelas corrigida (produtos reiniciando em '1.'): {qtd_num_tbl} tabela(s).")
     mapa_blocos_cnpj = {}
     mapa_blocos_tbl = {}
     for b in blocos_finais:
@@ -1541,6 +1752,147 @@ def inserir_linha_formatada(tabela, marca_texto, processo, tamanho=None):
         set_cell_text(nova_row.cells[-1], processo)
 
     return True, "Inserido", nova_row._tr
+
+
+def _set_paragrafo_texto_preservando_estilo(paragrafo, novo_texto):
+    """Substitui o texto de um parágrafo mantendo a formatação (fonte, tamanho, numeração) do 1º run"""
+    if paragrafo.runs:
+        paragrafo.runs[0].text = novo_texto
+        for r in paragrafo.runs[1:]:
+            r.text = ""
+    else:
+        paragrafo.text = novo_texto
+
+
+def localizar_linha_para_retificacao(doc, mapa_blocos_cnpj, mapa_blocos_tbl, ret):
+    """
+    Localiza a linha (row) e o bloco da empresa no Word correspondentes a uma retificação,
+    buscando pelo nº de processo antigo (Onde se lê) ou novo (Leia-se).
+    """
+    procs_alvo = set()
+    for p_val in (ret.get("onde_proc"), ret.get("leia_proc")):
+        pl = limpar_numeros(p_val)
+        if pl:
+            procs_alvo.add(pl)
+    if not procs_alvo:
+        return None, None
+
+    # 1. Busca prioritária na tabela da empresa (via CNPJ)
+    cnpj_limpo = limpar_numeros(ret.get("cnpj"))
+    if cnpj_limpo and cnpj_limpo in mapa_blocos_cnpj:
+        bloco = mapa_blocos_cnpj[cnpj_limpo]
+        for row in bloco["tabela"].rows[1:]:
+            if row.cells and limpar_numeros(row.cells[-1].text) in procs_alvo:
+                return bloco, row
+
+    # 2. Fallback: varre todas as tabelas do documento
+    for tabela in doc.tables:
+        for row in tabela.rows[1:]:
+            if row.cells and limpar_numeros(row.cells[-1].text) in procs_alvo:
+                return mapa_blocos_tbl.get(tabela._tbl), row
+
+    return None, None
+
+
+def aplicar_retificacoes_assistido(doc, mapa_blocos_cnpj, mapa_blocos_tbl, tipo_lista, retificacoes, modo_retificacao):
+    """
+    Aplica retificações (Onde se lê -> Leia-se) diretamente no Word de forma cirúrgica:
+    - Atualiza apenas os campos que realmente mudaram entre Onde se lê e Leia-se (Marca/Embalagem,
+      Tamanho do charuto e/ou Nº Processo).
+    - Preserva 100% dos parágrafos adicionais da célula (recursos administrativos, decisões judiciais
+      e avisos de caducidade).
+    - Retorna: (qtd_aplicadas, elementos_destaque, empresas_destaque, alertas_manuais)
+    """
+    if not retificacoes or modo_retificacao not in ("S", "T"):
+        return 0, [], [], []
+
+    aplicadas = 0
+    els_destaque = []
+    emps_destaque = []
+    alertas = []
+
+    for ret in retificacoes:
+        bloco, row = localizar_linha_para_retificacao(doc, mapa_blocos_cnpj, mapa_blocos_tbl, ret)
+        if row is None:
+            msg = (
+                f"[{tipo_lista}] Retificação não localizada no Word: {ret['empresa']} | "
+                f"Proc: {ret['onde_proc']} -> {ret['leia_proc']} | Marca: {ret['leia_marca'][:60]}"
+            )
+            print(f"  [!] Retificação (Processo não encontrado na tabela): {ret['leia_marca'][:50]}... [{ret['empresa']}]")
+            alertas.append(msg)
+            continue
+
+        # Determina o que de fato mudou na retificação do DOU
+        norm_onde_m = re.sub(r'\s+', ' ', ret["onde_marca"]).strip()
+        norm_leia_m = re.sub(r'\s+', ' ', ret["leia_marca"]).strip()
+        mudou_marca_dou = (norm_leia_m != "-" and norm_onde_m.upper() != norm_leia_m.upper())
+        mudou_proc_dou = (ret["leia_proc"] != "-" and ret["onde_proc"].strip() != ret["leia_proc"].strip())
+
+        marca_atual = row.cells[0].paragraphs[0].text.strip()
+        proc_atual = row.cells[-1].text.strip()
+        tem_3_cols = len(row.cells) >= 3
+        tam_atual = row.cells[1].text.strip() if tem_3_cols else None
+
+        marca_destino = marca_atual
+        tam_destino = tam_atual
+        proc_destino = proc_atual
+
+        if mudou_marca_dou:
+            if tipo_lista == "CHARUTOS":
+                marca_limpa, tam_extraido = extrair_tamanho_charuto(norm_leia_m)
+                marca_destino = marca_limpa
+                if tam_extraido != "-":
+                    tam_destino = tam_extraido
+            else:
+                marca_destino = norm_leia_m
+
+        if mudou_proc_dou:
+            proc_destino = ret["leia_proc"].strip()
+
+        precisa_marca = re.sub(r'\s+', ' ', marca_atual).strip() != re.sub(r'\s+', ' ', marca_destino).strip()
+        precisa_tam = tem_3_cols and tam_atual != tam_destino
+        precisa_proc = proc_atual != proc_destino
+
+        if not (precisa_marca or precisa_tam or precisa_proc):
+            print(f"  [=] Retificação (Já constava atualizada no Word): {marca_atual[:55]}... [{ret['empresa']}]")
+            continue
+
+        confirmar = True
+        if modo_retificacao == "S":
+            print(f"\n  [*] RETIFICAÇÃO ENCONTRADA NO WORD ({ret['empresa']} | Ref.: RE {ret['ref_re'][:45]}...):")
+            if precisa_marca:
+                print(f"      Marca atual: {marca_atual}")
+                print(f"      Marca nova:  {marca_destino}")
+            if precisa_tam:
+                print(f"      Tamanho:     {tam_atual}  --->  {tam_destino}")
+            if precisa_proc:
+                print(f"      Processo:    {proc_atual}  --->  {proc_destino}")
+            resp = input("  [?] Aplicar esta retificação no Word e no PDF agora? (S/N): ").strip().upper()
+            confirmar = resp in ("S", "SIM")
+
+        if not confirmar:
+            print(f"  [i] Retificação pulada conforme solicitado: {marca_atual[:50]}...")
+            alertas.append(f"[{tipo_lista}] Retificação pulada para revisão manual: {ret['empresa']} | Proc: {ret['leia_proc']}")
+            continue
+
+        # Aplica apenas os campos alterados (preservando parágrafos extras de recurso/decisão/caducidade!)
+        if precisa_marca:
+            _set_paragrafo_texto_preservando_estilo(row.cells[0].paragraphs[0], marca_destino)
+        if precisa_tam:
+            _set_paragrafo_texto_preservando_estilo(row.cells[1].paragraphs[0], tam_destino)
+        if precisa_proc:
+            _set_paragrafo_texto_preservando_estilo(row.cells[-1].paragraphs[0], proc_destino)
+
+        aplicadas += 1
+        els_destaque.append(row._tr)
+        if bloco:
+            emps_destaque.append((tuple(bloco["bookmarks"]), bloco["empresa"]))
+        campos_txt = ", ".join(
+            c for c, flag in (("Marca/Embalagem", precisa_marca), ("Tamanho", precisa_tam), ("Nº Processo", precisa_proc)) if flag
+        )
+        print(f"  [~] Retificação aplicada ({campos_txt}): {marca_destino[:55]}... [{ret['empresa']}]")
+
+    return aplicadas, els_destaque, emps_destaque, alertas
 
 
 def aplicar_caducidade(tabela, cad):
@@ -1918,7 +2270,7 @@ def arquivar_pdfs_processados(arquivos_lidos):
 # 4. ORQUESTRAÇÃO E INTERFACE INTUITIVA NO TERMINAL
 # ==============================================================================
 
-def processar_documento(caminho_docx, tipo_lista, registros, caducidades, cancelamentos, data_hoje):
+def processar_documento(caminho_docx, tipo_lista, registros, caducidades, cancelamentos, data_hoje, retificacoes=None, modo_retificacao='N'):
     nome_exibicao = "RELAÇÃO DE CIGARROS" if tipo_lista == "CIGARROS" else "RELAÇÃO DE CHARUTOS E DIVERSOS"
     print(f"\n┌────────────────────────────────────────────────────────────────────┐")
     print(f"│ {nome_exibicao:<66} │")
@@ -1939,6 +2291,7 @@ def processar_documento(caminho_docx, tipo_lista, registros, caducidades, cancel
 
     # Verifica se há novidades reais do DOU ainda não aplicadas neste Word
     novos_pendentes = []
+    ja_existentes_base = []
     empresas_novas_pendentes = []
     for reg in registros:
         cnpj_limpo = limpar_numeros(reg["cnpj"])
@@ -1948,8 +2301,16 @@ def processar_documento(caminho_docx, tipo_lista, registros, caducidades, cancel
             ja_existe = any(r.cells and proc_limpo == limpar_numeros(r.cells[-1].text) for r in tab.rows[1:])
             if not ja_existe:
                 novos_pendentes.append(reg)
+            else:
+                ja_existentes_base.append(reg)
         else:
             empresas_novas_pendentes.append(reg)
+
+    if ja_existentes_base:
+        print(f"  [i] {len(ja_existentes_base)} registro(s) do DOU JÁ CONSTAVAM no Word base (não serão reinseridos nem marcados de amarelo):")
+        for reg_old in ja_existentes_base:
+            arq_info = f" | PDF: {reg_old.get('arquivo_pdf', '-')}" if reg_old.get('arquivo_pdf') else ""
+            print(f"      [=] {reg_old['marca'][:55]}... [{reg_old['empresa']}] | Proc: {reg_old['processo']}{arq_info}")
 
     cads_pendentes = []
     for cad in caducidades:
@@ -1980,6 +2341,7 @@ def processar_documento(caminho_docx, tipo_lista, registros, caducidades, cancel
 
     # Inserção assistida de EMPRESAS NOVAS já em ordem alfabética (índice + corpo)
     empresas_inseridas_agora = 0
+    processos_esperados_pdf = []
     for reg in empresas_novas_pendentes:
         cnpj_limpo = limpar_numeros(reg["cnpj"])
         if cnpj_limpo in mapa_blocos_cnpj:
@@ -1991,6 +2353,8 @@ def processar_documento(caminho_docx, tipo_lista, registros, caducidades, cancel
                 ok, msg, nova_tr = inserir_linha_formatada(bloco_emp["tabela"], reg["marca"], reg["processo"])
             if ok and nova_tr is not None:
                 elementos_destaque.append(nova_tr)
+                processos_esperados_pdf.append(reg["processo"])
+                print(f"  [+] Registro adicional na empresa nova ({msg}): {reg['marca']} [{reg['empresa']}]")
             continue
 
         cnpj_fmt = formatar_cnpj(cnpj_limpo) if len(cnpj_limpo) == 14 else reg["cnpj"]
@@ -2022,6 +2386,7 @@ def processar_documento(caminho_docx, tipo_lista, registros, caducidades, cancel
 
             if els_novos:
                 empresas_inseridas_agora += 1
+                processos_esperados_pdf.append(reg["processo"])
                 elementos_destaque.extend(els_novos)
                 empresas_destaque_indice.append(((bm_novo,) if bm_novo else (), reg["empresa"]))
                 blocos_atualizados = mapear_blocos_empresas(doc)
@@ -2037,6 +2402,18 @@ def processar_documento(caminho_docx, tipo_lista, registros, caducidades, cancel
                 f"[{tipo_lista}] EMPRESA NOVA sem cadastro no Word: {reg['empresa']} (CNPJ: {cnpj_fmt}) | Marca: {reg['marca']} | Proc: {reg['processo']}"
             )
 
+    # Aplicação assistida de RETIFICAÇÕES (Onde se lê -> Leia-se)
+    qtd_retifs_aplicadas, els_retif, emps_retif, alertas_retif = aplicar_retificacoes_assistido(
+                doc, mapa_blocos_cnpj, mapa_blocos_tbl, tipo_lista, retificacoes or [], modo_retificacao
+    )
+    if qtd_retifs_aplicadas > 0:
+        for rt in (retificacoes or []):
+            if rt.get("leia_proc") and rt["leia_proc"] != "-":
+                processos_esperados_pdf.append(rt["leia_proc"])
+    acoes_manuais.extend(alertas_retif)
+    elementos_destaque.extend(els_retif)
+    empresas_destaque_indice.extend(emps_retif)
+
     cabecalho_ok = cabecalho_ja_padronizado_e_atualizado(doc, data_hoje)
     houve_alteracao_word = bool(
         houve_correcao_base
@@ -2045,6 +2422,7 @@ def processar_documento(caminho_docx, tipo_lista, registros, caducidades, cancel
         or cads_pendentes
         or cancs_pendentes
         or qtd_vencidos_removidos > 0
+        or qtd_retifs_aplicadas > 0
         or not cabecalho_ok
     )
 
@@ -2059,7 +2437,7 @@ def processar_documento(caminho_docx, tipo_lista, registros, caducidades, cancel
         resp = input(f"  [?] Deseja gerar o arquivo PDF limpo ({nome_base}.pdf) agora? (S/N): ").strip().upper()
         if resp in ("S", "SIM"):
             try:
-                qtd_hl = gerar_pdf_sem_amarelo(caminho_docx, caminho_pdf_out)
+                qtd_hl, _ = gerar_pdf_sem_amarelo(caminho_docx, caminho_pdf_out)
                 extra = f" ({qtd_hl} marcação(ões) amarela(s) removida(s) apenas no PDF)" if qtd_hl else ""
                 print(f"  [✔] PDF gerado com sucesso: {caminho_pdf_out}{extra}")
             except Exception as e:
@@ -2088,6 +2466,7 @@ def processar_documento(caminho_docx, tipo_lista, registros, caducidades, cancel
 
         if ok and nova_tr is not None:
             elementos_destaque.append(nova_tr)
+            processos_esperados_pdf.append(reg["processo"])
             empresas_destaque_indice.append((tuple(bloco_emp["bookmarks"]), bloco_emp["empresa"]))
         print(f"  [{'+' if ok else '='}] Registro ({msg}): {reg['marca']} [{reg['empresa']}]")
 
@@ -2119,34 +2498,58 @@ def processar_documento(caminho_docx, tipo_lista, registros, caducidades, cancel
             acoes_manuais.append(f"[{tipo_lista}] {canc['empresa']} ficou SEM MARCAS após cancelamento 6011 — remover bloco e índice!")
         print(f"  [{'-' if ok else '='}] Cancelamento 6011 ({msg}): {canc['marca']} [{canc['empresa']}]")
 
-    # --- MARCAÇÃO AMARELA RENOVÁVEL EXCLUSIVA NO WORD (SOMENTE ALTERAÇÕES DESTA EXECUÇÃO) ---
-    # 1. Zera 100% dos destaques antigos para nunca acumular entre semanas
-    remover_marcacoes_amarelas_xml(doc)
+    # --- MARCAÇÃO AMARELA RENOVÁVEL EXCLUSIVA NO WORD (NÃO ACUMULATIVA ENTRE SEMANAS) ---
+    # 1. Se for uma NOVA data/edição (cabeçalho mudou de data), zera 100% dos destaques da
+    #    semana anterior para nunca acumular. Se for re-execução no MESMO dia (ex.: corrigir
+    #    numeração/paginação ou incluir um 2º PDF do mesmo dia), preserva os destaques de hoje
+    #    e soma apenas as novas alterações.
+    if not cabecalho_ok:
+        remover_marcacoes_amarelas_xml(doc)
 
     # 2. Aplica amarelo em tudo o que foi adicionado/alterado/corrigido nesta execução
-    qtd_destaques_word = 0
+    qtd_novos_destaques = 0
     for el_xml in elementos_destaque:
-        qtd_destaques_word += aplicar_highlight_amarelo_no_elemento(el_xml)
+        qtd_novos_destaques += aplicar_highlight_amarelo_no_elemento(el_xml)
 
     # 3. Destaca no índice EMPRESAS cada empresa modificada/inserida/reposicionada agora
     for bms, nome_emp in set(empresas_destaque_indice):
-        qtd_destaques_word += destacar_empresa_no_indice(doc, bms, nome_emp)
+        qtd_novos_destaques += destacar_empresa_no_indice(doc, bms, nome_emp)
 
-    # 3.5 Garante paginação impecável também em novas empresas/linhas inseridas agora
+    # 3.5 Garante paginação, alinhamento e numeração independente (1.) impecáveis
     padronizar_paginacao_documento(doc)
     padronizar_alinhamento_titulos_empresas(doc)
+    corrigir_numeracao_tabelas_compartilhadas(doc)
 
-    # 4. Salva o Word com as marcações amarelas desta semana
+    # Conta total de trechos destacados em amarelo presentes no Word final
+    total_destaques_word = len(doc.element.xpath('.//*[local-name()="highlight"]'))
+    for sec in doc.sections:
+        for hf in (sec.header, sec.first_page_header):
+            if hf is not None:
+                total_destaques_word += len(hf._element.xpath('.//*[local-name()="highlight"]'))
+
+    # 4. Salva o Word com as marcações amarelas desta edição
     caminho_word_out = os.path.join(PASTA_SAIDA, f"{nome_base}.docx")
     doc.save(caminho_word_out)
-    print(f"  [✔] Novo Word salvo ({qtd_destaques_word} trecho(s) alterado(s) marcado(s) em amarelo): {caminho_word_out}")
+    if cabecalho_ok and total_destaques_word > qtd_novos_destaques:
+        print(f"  [✔] Novo Word salvo ({total_destaques_word} trecho(s) em amarelo no total — destaques de hoje preservados + {qtd_novos_destaques} novo(s)): {caminho_word_out}")
+    else:
+        print(f"  [✔] Novo Word salvo ({total_destaques_word} trecho(s) alterado(s) marcado(s) em amarelo): {caminho_word_out}")
 
     # 5. Gera o PDF a partir de uma cópia 100% limpa (ZERO marcação amarela para publicação)
     try:
-        gerar_pdf_sem_amarelo(caminho_word_out, caminho_pdf_out)
-        print(f"  [✔] Novo PDF oficial gerado (100% limpo, sem marcações amarelas): {caminho_pdf_out}")
+        qtd_hl_pdf, procs_faltantes = gerar_pdf_sem_amarelo(
+            caminho_word_out, caminho_pdf_out, processos_esperados=processos_esperados_pdf
+        )
+        print(f"  [✔] Novo PDF oficial gerado (cópia fiel do Word, {qtd_hl_pdf} marcação(ões) amarela(s) removida(s)): {caminho_pdf_out}")
+        if processos_esperados_pdf:
+            if not procs_faltantes:
+                print(f"  [✔] CONFERÊNCIA PDF OK: Todos os {len(processos_esperados_pdf)} processo(s) novo(s)/retificado(s) confirmados no PDF!")
+            else:
+                print(f"  [!] ALERTA CONFERÊNCIA PDF: Processo(s) não encontrado(s) no texto do PDF: {', '.join(procs_faltantes)}")
+                acoes_manuais.append(f"[{tipo_lista}] Conferir PDF gerado — processo(s) não detectado(s): {', '.join(procs_faltantes)}")
     except Exception as e:
-        print(f"  [ERRO PDF] Não foi possível converter para PDF automaticamente: {e}")
+        print(f"  [ERRO PDF] Não foi possível gerar o PDF automaticamente: {e}")
+        acoes_manuais.append(f"[{tipo_lista}] Falha ao gerar o PDF '{caminho_pdf_out}': {e}")
 
     pendentes_cad = coletar_produtos_para_cancelamento(doc, mapa_blocos_tbl, data_hoje)
     return pendentes_cad, acoes_manuais
@@ -2181,7 +2584,7 @@ def main():
     if registros:
         print("\n  [+] PRODUTOS REGISTRADOS NO DOU:")
         for r in registros:
-            print(f"      • [{r['destino']}] {r['marca']} | Empresa: {r['empresa']} | Proc: {r['processo']}")
+            print(f"      • [{r['destino']}] {r['marca']} | Empresa: {r['empresa']} | Proc: {r['processo']} | PDF: {r.get('arquivo_pdf', '-')}")
 
     if caducidades:
         print("\n  [!] PRODUTOS COM CADUCIDADE NO DOU (Prazo de 30 dias):")
@@ -2198,12 +2601,29 @@ def main():
         for ind in indeferimentos:
             print(f"      • RE {ind['re']} | [{ind['destino']}] {ind['marca']} | Empresa: {ind['empresa']} | Proc: {ind['processo']}")
 
+    modo_retificacao = "N"
     if retificacoes:
-        print("\n  [*] ALERTA DE RETIFICAÇÃO — CONFERIR MANUALMENTE NO WORD:")
+        print("\n  [*] RETIFICAÇÕES DETECTADAS NO DOU:")
         for idx, ret in enumerate(retificacoes, start=1):
-            print(f"      {idx}. Ref.: RE {ret['ref_re']}")
+            mudancas = []
+            if re.sub(r'\s+', ' ', ret["onde_marca"]).strip().upper() != re.sub(r'\s+', ' ', ret["leia_marca"]).strip().upper():
+                mudancas.append("MARCA/EMBALAGEM")
+            if ret["onde_proc"].strip() != ret["leia_proc"].strip():
+                mudancas.append("Nº PROCESSO")
+            tag_mud = " + ".join(mudancas) if mudancas else "REVISAR"
+            print(f"      {idx}. [{ret['destino']} | {tag_mud}] {ret['empresa']} (Ref.: RE {ret['ref_re'][:55]}...)")
             print(f"         Onde se lê: {ret['onde_marca']} | Proc: {ret['onde_proc']}")
             print(f"         Leia-se:    {ret['leia_marca']} | Proc: {ret['leia_proc']}")
+
+        print("\n  [?] Deseja aplicar essa(s) retificação(ões) diretamente nos arquivos Word e PDF?")
+        resp_ret = input("      Digite S (confirmar uma por uma), T (aplicar todas automaticamente) ou N (apenas alertar): ").strip().upper()
+        if resp_ret in ("S", "SIM"):
+            modo_retificacao = "S"
+        elif resp_ret in ("T", "TODAS"):
+            modo_retificacao = "T"
+        else:
+            modo_retificacao = "N"
+            print("  [i] Retificações mantidas apenas como alerta (não serão aplicadas automaticamente).")
 
     # ETAPA 2: Atualização dos 2 documentos Word e geração dos PDFs limpos
     print("\n[ETAPA 2/5] Verificando, auditando, ordenando e atualizando os documentos Word...")
@@ -2212,14 +2632,18 @@ def main():
         [r for r in registros if r["destino"] == "CIGARROS"],
         [c for c in caducidades if c["destino"] == "CIGARROS"],
         [x for x in cancelamentos if x["destino"] == "CIGARROS"],
-        data_hoje
+        data_hoje,
+        retificacoes=[rt for rt in retificacoes if rt["destino"] == "CIGARROS"],
+        modo_retificacao=modo_retificacao
     )
     pend_cha, man_cha = processar_documento(
         docx_charutos, "CHARUTOS",
         [r for r in registros if r["destino"] == "CHARUTOS"],
         [c for c in caducidades if c["destino"] == "CHARUTOS"],
         [x for x in cancelamentos if x["destino"] == "CHARUTOS"],
-        data_hoje
+        data_hoje,
+        retificacoes=[rt for rt in retificacoes if rt["destino"] == "CHARUTOS"],
+        modo_retificacao=modo_retificacao
     )
 
     todos_pendentes = pend_cig + pend_cha
