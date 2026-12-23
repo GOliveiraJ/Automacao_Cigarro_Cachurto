@@ -141,18 +141,20 @@ def encontrar_docx_recente(prefixos):
 def extrair_texto_pagina_com_colunas(page):
     """
     Detecta automaticamente as calhas verticais (1, 2 ou 3 colunas) da página do DOU
-    usando a posição real das palavras, preservando o início de cada coluna.
+    usando a posição real das palavras, preservando o início de cada coluna e usando
+    tolerância horizontal fina (x_tolerance=1.2, x_tolerance_ratio=0.14) para impedir
+    que linhas justificadas apertadas tenham palavras coladas.
     """
     w, h = page.width, page.height
-    words = page.extract_words()
+    words = page.extract_words(x_tolerance=1.2, x_tolerance_ratio=0.14)
     if not words:
         return ""
 
     top_corpo = h * 0.055
     bot_corpo = h * 0.945
 
-    cabecalho = page.crop((0, 0, w, top_corpo)).extract_text() or ""
-    rodape = page.crop((0, bot_corpo, w, h)).extract_text() or ""
+    cabecalho = page.crop((0, 0, w, top_corpo)).extract_text(x_tolerance=1.2, x_tolerance_ratio=0.14) or ""
+    rodape = page.crop((0, bot_corpo, w, h)).extract_text(x_tolerance=1.2, x_tolerance_ratio=0.14) or ""
 
     w_int = int(w)
     occ = [0] * (w_int + 1)
@@ -182,7 +184,7 @@ def extrair_texto_pagina_com_colunas(page):
 
     partes = [cabecalho]
     for i in range(len(cortes) - 1):
-        col_txt = page.crop((cortes[i], top_corpo, cortes[i + 1], bot_corpo)).extract_text() or ""
+        col_txt = page.crop((cortes[i], top_corpo, cortes[i + 1], bot_corpo)).extract_text(x_tolerance=1.2, x_tolerance_ratio=0.14) or ""
         partes.append(col_txt)
     partes.append(rodape)
     return "\n".join(partes)
@@ -193,7 +195,7 @@ def extrair_texto_pdf(caminho_pdf):
     texto_total = ""
     with pdfplumber.open(caminho_pdf) as pdf:
         for page in pdf.pages:
-            texto_bruto = page.extract_text() or ""
+            texto_bruto = page.extract_text(x_tolerance=1.2, x_tolerance_ratio=0.14) or ""
 
             if not texto_bruto.strip():
                 print(f"  [OCR] Lendo PDF imagem: {os.path.basename(caminho_pdf)}...")
@@ -240,23 +242,226 @@ def eh_cigarro(marca_texto):
 
 
 def extrair_tamanho_charuto(marca_texto):
-    """Extrai medidas de charuto '(charuto-(127x63)mm)' -> '127 x 63' e limpa o texto da marca"""
+    """
+    Extrai medidas de charuto/cigarrilha em qualquer variação do DOU:
+    - '(charuto-(127x63)mm)' -> '127 x 63'
+    - '(charuto (125 x 20) mm)' -> '125 x 20'
+    - '(charuto - 12,5 x 2,0 cm)' -> '12,5 x 2,0 cm'
+    - '(charuto-(127×63)mm)' -> '127 x 63'
+    Mantém o texto da marca limpo como '(charuto)'.
+    """
     padrao = re.search(
-        r'\(charuto\s*[-–]?\s*\(?\s*(\d+[.,]?\d*)\s*[xX]\s*(\d+[.,]?\d*)\s*\)?\s*mm\)',
+        r'\((charuto|cigarrilha)\s*[-–,]?\s*\(?\s*(\d+(?:[.,]\d+)?)\s*[xX×]\s*(\d+(?:[.,]\d+)?)\s*\)?\s*(mm|cm)?\s*\)',
         marca_texto,
         re.IGNORECASE
     )
     if padrao:
-        comp, circ = padrao.groups()
-        tamanho = f"{comp} x {circ}"
-        marca_limpa = re.sub(
-            r'\(charuto\s*[-–]?\s*\(?\s*\d+[.,]?\d*\s*[xX]\s*\d+[.,]?\d*\s*\)?\s*mm\)',
-            '(charuto)',
-            marca_texto,
-            flags=re.IGNORECASE
+        tipo_prod, comp, circ, unidade = padrao.groups()
+        unidade_txt = (unidade or "mm").lower()
+        tamanho = f"{comp} x {circ}" if unidade_txt == "mm" else f"{comp} x {circ} {unidade_txt}"
+        marca_limpa = (
+            marca_texto[:padrao.start()]
+            + f"({tipo_prod.lower()})"
+            + marca_texto[padrao.end():]
         )
-        return marca_limpa.strip(), tamanho
-    return marca_texto.strip(), "-"
+        return re.sub(r'\s+', ' ', marca_limpa).strip(), tamanho
+    return re.sub(r'\s+', ' ', marca_texto).strip(), "-"
+
+
+def normalizar_texto_produto_comparacao(texto):
+    """
+    Normaliza apenas diferenças irrelevantes de espaçamento/hífen para comparar a descrição
+    do produto no Word vs. DOU, preservando 100% de números, medidas (mm/cm/g), diâmetros,
+    quantidades e palavras — garantindo que até 1cm ou 1mm de diferença seja detectado.
+    """
+    txt = str(texto or "").replace('\xa0', ' ')
+    txt = re.sub(r'[–—]', '-', txt)
+    txt = re.sub(r'\s*-\s*', ' - ', txt)
+    txt = re.sub(r'\s*,\s*', ', ', txt)
+    # Normaliza apenas espaço entre número e unidade (ex.: '30 g' == '30g', '12 cm' == '12cm')
+    txt = re.sub(r'(\d)\s+(g|mg|kg|mm|cm|ml)\b', r'\1\2', txt, flags=re.IGNORECASE)
+    txt = re.sub(r'\s+', ' ', txt).strip()
+    return txt.upper()
+
+
+def normalizar_tamanho_comparacao(tam):
+    """Normaliza medida de charuto para comparação exata (ex.: '125 X 20' == '125 x 20', mas '125 x 20' != '126 x 20')"""
+    t = str(tam or "").replace('\xa0', ' ').strip().lower()
+    if t in ("", "-", "—", "–"):
+        return "-"
+    t = t.replace("×", "x")
+    t = re.sub(r'\s*x\s*', ' x ', t)
+    t = re.sub(r'\s+', ' ', t).strip()
+    return t
+
+
+def extrair_assinatura_medidas_quantidades(marca_texto):
+    """
+    Extrai a assinatura numérica de medidas e quantidades da especificação/embalagem do produto
+    (gramaturas, volumes, comprimentos, diâmetros e quantidades de unidades/embalagens),
+    ignorando variações meramente redacionais (ex.: 'saco para 30g' vs 'saco com 30 g',
+    '27, 30 e 35 g' vs '27g, 30g e 35g', '20 unidades' vs '20 cigarros de palha').
+    Usada para filtrar RENOVAÇÕES (6003/6072), disparando atualização SOMENTE quando
+    houver alteração real em medidas ou quantidades.
+    """
+    txt = str(marca_texto or "").replace('\xa0', ' ')
+
+    # Isola a parte de especificações/embalagens (após o 1º '(' ou a partir de 'embalage'),
+    # evitando que números no nome comercial (ex.: 'NAY 66', '7 PONTAS') interfiram.
+    m_spec = re.search(r'\(|embalage', txt, re.IGNORECASE)
+    trecho = txt[m_spec.start():] if m_spec else txt
+
+    # Remove expressões estruturais que não são medidas/quantidades de produto (ex.: '3 dobras')
+    trecho = re.sub(r'\b\d+\s+dobras?\b', '', trecho, flags=re.IGNORECASE)
+
+    # Captura todos os números seguidos opcionalmente por unidade (g, mg, kg, mm, cm, ml)
+    padrao = re.compile(r'(\d+(?:[.,]\d+)?)\s*(mg|kg|mm|cm|ml|g)?\b', re.IGNORECASE)
+    brutos = []
+    for m in padrao.finditer(trecho):
+        num_str, unid = m.groups()
+        # Normaliza formato decimal ('12,50' -> '12.5', '30,0' -> '30')
+        num_norm = num_str.replace(',', '.')
+        if '.' in num_norm:
+            num_norm = num_norm.rstrip('0').rstrip('.')
+        brutos.append([num_norm, (unid or "").lower(), m.start(), m.end()])
+
+    # Propaga unidade compartilhada em listas como '27, 30, 35 e 160 g' -> '27g, 30g, 35g, 160g'
+    for idx in range(len(brutos) - 2, -1, -1):
+        if not brutos[idx][1] and brutos[idx + 1][1]:
+            entre = trecho[brutos[idx][3]:brutos[idx + 1][2]].strip().lower()
+            if entre in (",", "e", "a", "-", "/", "ou"):
+                brutos[idx][1] = brutos[idx + 1][1]
+
+    # Retorna tupla ordenada (multiconjunto) de pares (numero, unidade) para não gerar falso positivo por ordem de listagem
+    assinatura = sorted(f"{n}{u}" for n, u, _, _ in brutos)
+    return tuple(assinatura)
+
+
+
+VOCAB_EMBALAGEM_DOU = sorted({
+    "embalagens", "embalagem", "primárias", "primarias", "primária", "primaria",
+    "secundárias", "secundarias", "secundária", "secundaria", "terciárias", "terciarias",
+    "terciária", "terciaria", "unidades", "unidade", "cigarros", "cigarro",
+    "cigarrilhas", "cigarrilha", "charutos", "charuto", "palheiros", "palheiro",
+    "desfiado", "narguilé", "narguile", "cachimbo", "mascar", "mascável", "mascavél",
+    "inalado", "filtro", "palha", "kretek", "kretec", "fumo", "tabaco",
+    "caixas", "caixa", "sacos", "saco", "pacotes", "pacote", "maços", "macos", "maço", "maco",
+    "boxes", "box", "latas", "lata", "potes", "pote", "displays", "display",
+    "cartuchos", "cartucho", "cartelas", "cartela", "envelopes", "envelope",
+    "estojos", "estojo", "tubos", "tubo", "frascos", "frasco", "pouches", "pouch",
+    "madeira", "papelão", "papelao", "plástico", "plastico", "celofane", "alumínio", "aluminio",
+    "metálica", "metalica", "rígida", "rigida", "flexível", "flexivel", "dobras", "dobra",
+    "zip", "lock", "piteira", "importado", "nacional", "produto", "tipo", "cada",
+    "para", "com", "sem", "por", "de", "da", "do", "em", "ou", "e", "a",
+}, key=len, reverse=True)
+
+_SUBSTANTIVOS_EMBALAGEM_DOU = {
+    "embalagens", "embalagem", "primárias", "primarias", "primária", "primaria",
+    "secundárias", "secundarias", "secundária", "secundaria", "terciárias", "terciarias",
+    "terciária", "terciaria", "unidades", "unidade", "cigarros", "cigarro",
+    "cigarrilhas", "cigarrilha", "charutos", "charuto", "palheiros", "palheiro",
+    "desfiado", "narguilé", "narguile", "cachimbo", "caixas", "caixa", "sacos", "saco",
+    "pacotes", "pacote", "maços", "macos", "maço", "maco", "boxes", "box",
+    "latas", "lata", "potes", "pote", "displays", "display", "cartuchos", "cartucho",
+    "envelopes", "envelope", "estojos", "estojo", "tubos", "tubo", "frascos", "frasco",
+    "pouches", "pouch", "madeira", "papelão", "papelao", "plástico", "plastico", "celofane",
+}
+
+
+def _segmentar_token_colado(token):
+    """
+    Separa um token anormalmente colado de especificação de embalagem
+    (ex.: 'secundáriascaixacom5embalagensprimáriassaco', 'com15gecaixacom6embalagens')
+    usando programação dinâmica exata sobre o vocabulário técnico ANVISA + números/unidades.
+    Só separa se 100% do token for coberto perfeitamente (zero risco em palavras normais).
+    """
+    m_borda = re.match(r'^([(\[\"\']*)([^()\[\]\"\',;.:]+)([)\]\'\",;.:]*)$', token)
+    if not m_borda:
+        return token
+    pref, miolo, suf = m_borda.groups()
+
+    if miolo.lower() in VOCAB_EMBALAGEM_DOU:
+        return token
+
+    tem_letra_antes_digito = bool(re.search(r'[A-Za-zÀ-ÿ]\d', miolo))
+    tem_digito_unidade_e_mais = bool(re.search(r'\d(?:mg|kg|mm|cm|ml|g)[A-Za-zÀ-ÿ]', miolo, re.IGNORECASE))
+    tem_digito_e_palavra = bool(re.search(r'\d(?!(?:mg|kg|mm|cm|ml|g|º|ª|o|a)\b)[A-Za-zÀ-ÿ]{2,}', miolo, re.IGNORECASE))
+    eh_candidato_letras = miolo.isalpha() and len(miolo) >= 7
+
+    if not (tem_letra_antes_digito or tem_digito_unidade_e_mais or tem_digito_e_palavra or eh_candidato_letras):
+        return token
+
+    n = len(miolo)
+    dp = [None] * (n + 1)
+    dp[0] = []
+    low = miolo.lower()
+
+    for i in range(n):
+        if dp[i] is None:
+            continue
+        m_nu = re.match(r'\d+(?:[.,]\d+)?(?:mg|kg|mm|cm|ml|g)', low[i:])
+        if m_nu:
+            fim = i + m_nu.end()
+            cand = dp[i] + [miolo[i:fim]]
+            if dp[fim] is None or len(cand) < len(dp[fim]):
+                dp[fim] = cand
+        m_num = re.match(r'\d+(?:[.,]\d+)?', low[i:])
+        if m_num:
+            fim = i + m_num.end()
+            cand = dp[i] + [miolo[i:fim]]
+            if dp[fim] is None or len(cand) < len(dp[fim]):
+                dp[fim] = cand
+        for w in VOCAB_EMBALAGEM_DOU:
+            if low.startswith(w, i):
+                fim = i + len(w)
+                cand = dp[i] + [miolo[i:fim]]
+                if dp[fim] is None or len(cand) < len(dp[fim]):
+                    dp[fim] = cand
+
+    if dp[n] is None or len(dp[n]) < 2:
+        return token
+
+    # Para tokens compostos só de letras, exige ao menos um substantivo técnico de embalagem
+    if miolo.isalpha():
+        if not any(p.lower() in _SUBSTANTIVOS_EMBALAGEM_DOU for p in dp[n]):
+            return token
+
+    return pref + " ".join(dp[n]) + suf
+
+
+def corrigir_palavras_coladas_marca(texto):
+    """
+    Corrige palavras coladas na especificação/embalagem de um produto (comuns em linhas
+    justificadas apertadas de PDFs do DOU), preservando 100% do nome comercial da marca.
+    """
+    if not texto:
+        return texto
+    txt = str(texto)
+
+    m_spec = re.search(r'\(|embalage', txt, re.IGNORECASE)
+    if not m_spec:
+        return txt
+
+    prefixo_marca = txt[:m_spec.start()]
+    trecho_spec = txt[m_spec.start():]
+
+    trecho_novo = re.sub(r'([,;])(?=[A-Za-zÀ-ÿ])', r'\1 ', trecho_spec)
+    partes = re.split(r'(\s+|[-–—])', trecho_novo)
+    alterou = (trecho_novo != trecho_spec)
+    for idx in range(0, len(partes), 2):
+        tok = partes[idx]
+        if not tok:
+            continue
+        novo_tok = _segmentar_token_colado(tok)
+        if novo_tok != tok:
+            partes[idx] = novo_tok
+            alterou = True
+
+    if not alterou:
+        return txt
+
+    spec_limpo = re.sub(r' {2,}', ' ', "".join(partes)).strip()
+    return prefixo_marca + spec_limpo
 
 
 def extrair_retificacoes_ggtab(texto):
@@ -306,9 +511,11 @@ def extrair_retificacoes_ggtab(texto):
             re.IGNORECASE | re.DOTALL
         )
         m_proc = re.search(r'Processo:\s*([\d./-]+)', bloco_lado, re.IGNORECASE)
-        marca = re.sub(r'\s+', ' ', m_marca.group(1)).strip() if m_marca else "-"
+        m_exp = re.search(r'Expediente:\s*([\d./-]+)', bloco_lado, re.IGNORECASE)
+        marca = corrigir_palavras_coladas_marca(re.sub(r'\s+', ' ', m_marca.group(1)).strip()) if m_marca else "-"
         proc = m_proc.group(1).strip() if m_proc else "-"
-        return empresa, cnpj, marca, proc
+        exp = m_exp.group(1).strip() if m_exp else "-"
+        return empresa, cnpj, marca, proc, exp
 
     for idx_m, m_inicio in enumerate(matches):
         ref_re = re.sub(r'\s+', ' ', m_inicio.group(1)).strip()
@@ -325,8 +532,8 @@ def extrair_retificacoes_ggtab(texto):
             onde_txt = partes[0]
             leia_txt = partes[1] if len(partes) > 1 else ""
 
-            e_onde, c_onde, m_onde, p_onde = extrair_lado(onde_txt)
-            e_leia, c_leia, m_leia, p_leia = extrair_lado(leia_txt)
+            e_onde, c_onde, m_onde, p_onde, exp_onde = extrair_lado(onde_txt)
+            e_leia, c_leia, m_leia, p_leia, exp_leia = extrair_lado(leia_txt)
             if m_onde != "-" or m_leia != "-":
                 marca_ref = m_leia if m_leia != "-" else m_onde
                 retifs.append({
@@ -336,8 +543,10 @@ def extrair_retificacoes_ggtab(texto):
                     "destino": "CIGARROS" if eh_cigarro(marca_ref) else "CHARUTOS",
                     "onde_marca": m_onde,
                     "onde_proc": p_onde,
+                    "onde_exp": exp_onde,
                     "leia_marca": m_leia,
                     "leia_proc": p_leia,
+                    "leia_exp": exp_leia,
                 })
     return retifs
 
@@ -345,25 +554,26 @@ def extrair_retificacoes_ggtab(texto):
 def analisar_pdfs_dou():
     """
     Varre os PDFs em arquivos_dou/ e separa (com deduplicação automática):
-    - registros_novos: Assunto 6001 / 6071 em RE de Deferimento
+    - registros_novos: Assunto 6001 / 6071 em RE de Deferimento (insere ou atualiza se já existir)
+    - renovacoes:      Assunto 6003 / 6072 em RE de Deferimento (verifica alterações de medidas/diâmetro/embalagem)
     - caducidades:     Assunto 6012 (mantém na lista com aviso de recolhimento em 30 dias)
     - cancelamentos:   Assunto 6011 (remove a linha definitivamente)
     - indeferimentos:  RE de Indeferimento (apenas sinalização informativa no terminal)
-    - retificacoes:    Pares Onde se lê / Leia-se da GGTAB (alerta de conferência manual)
+    - retificacoes:    Pares Onde se lê / Leia-se da GGTAB (alerta / aplicação assistida)
     - arquivos_lidos:  Lista dos nomes de PDFs processados (para arquivamento opcional)
     """
-    registros_novos, caducidades, cancelamentos, indeferimentos, retificacoes = [], [], [], [], []
+    registros_novos, renovacoes, caducidades, cancelamentos, indeferimentos, retificacoes = [], [], [], [], [], []
     vistos = set()
     retifs_vistas = set()
 
     if not os.path.exists(PASTA_PDFS):
         print(f"  [AVISO] Pasta '{PASTA_PDFS}' não encontrada.")
-        return registros_novos, caducidades, cancelamentos, indeferimentos, retificacoes, []
+        return registros_novos, renovacoes, caducidades, cancelamentos, indeferimentos, retificacoes, []
 
     arquivos = [f for f in os.listdir(PASTA_PDFS) if f.lower().endswith('.pdf')]
     if not arquivos:
         print(f"  [AVISO] Nenhum PDF encontrado na pasta '{PASTA_PDFS}'.")
-        return registros_novos, caducidades, cancelamentos, indeferimentos, retificacoes, []
+        return registros_novos, renovacoes, caducidades, cancelamentos, indeferimentos, retificacoes, []
 
     for arq in arquivos:
         caminho = os.path.join(PASTA_PDFS, arq)
@@ -371,7 +581,12 @@ def analisar_pdfs_dou():
         data_dou = extrair_data_dou(texto) or datetime.now().strftime("%d/%m/%Y")
 
         for ret in extrair_retificacoes_ggtab(texto):
-            chave_ret = (limpar_numeros(ret["onde_proc"]), limpar_numeros(ret["leia_proc"]), ret["leia_marca"][:40])
+            chave_ret = (
+                limpar_numeros(ret["onde_proc"]),
+                limpar_numeros(ret["leia_proc"]),
+                limpar_numeros(ret.get("leia_exp")),
+                ret["leia_marca"][:40]
+            )
             if chave_ret not in retifs_vistas:
                 retifs_vistas.add(chave_ret)
                 retificacoes.append(ret)
@@ -387,10 +602,14 @@ def analisar_pdfs_dou():
 
             match_re = re.search(r'RESOLU[ÇC][ÃA]O-RE\s+N[º°o]\s*([\d.]+)', bloco, re.IGNORECASE)
             if not match_re:
-                continue
-            num_re = match_re.group(1)
+                # Permite também extratos isolados sem a linha de título RESOLUÇÃO-RE, desde que tenham Art. 1º + ANEXO
+                if not (re.search(r'\bArt\.\s*1[º°o]', bloco, re.IGNORECASE) and re.search(r'\bANEXO\b', bloco)):
+                    continue
+                num_re = "-"
+            else:
+                num_re = match_re.group(1)
 
-            if "PRODUTOS FUMÍGENOS" not in bloco.upper() and "PRODUTOS FUMIGENOS" not in bloco.upper():
+            if not re.search(r'PRODUTOS?\s+FUM[ÍI]GENOS?', bloco, re.IGNORECASE):
                 continue
 
             partes_anexo = re.split(r'\bANEXO\b', bloco, maxsplit=1)
@@ -430,6 +649,7 @@ def analisar_pdfs_dou():
                 if linha.lower().startswith("marca:"):
                     marca_txt = linha[6:].strip()
                     processo = ""
+                    expediente = ""
                     assunto = ""
                     j = i + 1
 
@@ -437,18 +657,30 @@ def analisar_pdfs_dou():
                         l_sub = linhas[j]
                         if l_sub.lower().startswith("processo:"):
                             processo = l_sub.split(":", 1)[1].strip()
+                        elif l_sub.lower().startswith("expediente:"):
+                            expediente = l_sub.split(":", 1)[1].strip()
                         elif l_sub.lower().startswith("assunto:"):
                             assunto = l_sub.split(":", 1)[1].strip()
                             break
                         elif l_sub.lower().startswith(("cnpj:", "marca:")):
                             j -= 1
                             break
-                        elif not l_sub.lower().startswith(("expediente:", "vencimento:")):
+                        elif not l_sub.lower().startswith(("vencimento:",)):
                             if not processo:
                                 marca_txt += " " + l_sub
                         j += 1
 
-                    chave_unica = (limpar_numeros(processo), assunto[:4], "INDEF" if "INDEFERIR" in cabecalho_re else "OUTRO")
+                    marca_txt = corrigir_palavras_coladas_marca(re.sub(r'\s+', ' ', marca_txt).strip())
+
+                    # Chave de deduplicação considera Processo + Expediente + Assunto + medidas/descrição,
+                    # permitindo detectar se o mesmo Processo/Expediente saiu novamente com medidas diferentes
+                    chave_unica = (
+                        limpar_numeros(processo),
+                        limpar_numeros(expediente),
+                        assunto[:4],
+                        "INDEF" if "INDEFERIR" in cabecalho_re else "OUTRO",
+                        normalizar_texto_produto_comparacao(marca_txt)
+                    )
                     if processo and chave_unica not in vistos:
                         vistos.add(chave_unica)
                         item = {
@@ -458,6 +690,7 @@ def analisar_pdfs_dou():
                             "cnpj": cnpj_atual,
                             "marca": marca_txt,
                             "processo": processo,
+                            "expediente": expediente or "-",
                             "assunto": assunto,
                             "destino": "CIGARROS" if eh_cigarro(marca_txt) else "CHARUTOS",
                             "arquivo_pdf": arq
@@ -469,6 +702,8 @@ def analisar_pdfs_dou():
                             cancelamentos.append(item)
                         elif "INDEFERIR" in cabecalho_re:
                             indeferimentos.append(item)
+                        elif ("6003" in assunto or "6072" in assunto) and "DEFERIR" in cabecalho_re:
+                            renovacoes.append(item)
                         elif ("6001" in assunto or "6071" in assunto) and "DEFERIR" in cabecalho_re:
                             registros_novos.append(item)
 
@@ -476,7 +711,7 @@ def analisar_pdfs_dou():
                     continue
                 i += 1
 
-    return registros_novos, caducidades, cancelamentos, indeferimentos, retificacoes, arquivos
+    return registros_novos, renovacoes, caducidades, cancelamentos, indeferimentos, retificacoes, arquivos
 
 
 # ==============================================================================
@@ -555,9 +790,11 @@ def limpar_bookmarks_orfaos_entre_blocos(doc):
 
 def aplicar_highlight_amarelo_no_elemento(elemento_xml):
     """
-    Aplica marcação amarela (<w:highlight w:val="yellow"/>) em todos os runs de texto
-    dentro de um elemento XML (parágrafo, linha de tabela, célula ou entrada do índice),
-    ignorando runs de controle de campo (fldChar / instrText).
+    Aplica marcação amarela (<w:highlight w:val="yellow"/>) de forma reforçada em todos os
+    runs de texto dentro de um elemento XML (parágrafo, linha de tabela, célula ou índice):
+    - Remove eventual sombreamento branco no run (<w:rPr><w:shd w:fill="FFFFFF"/>) herdado
+      de colagens antigas, que no Word esconde o marca-texto amarelo;
+    - Ignora apenas runs de controle de campo (fldChar / instrText) para nunca corromper o TOC.
     """
     if elemento_xml is None or elemento_xml.getparent() is None:
         return 0
@@ -569,13 +806,32 @@ def aplicar_highlight_amarelo_no_elemento(elemento_xml):
         if not tem_conteudo or tem_controle:
             continue
         rpr = r.get_or_add_rPr()
+        # Remove sombreamento de run (ex.: FFFFFF branco) que impede o amarelo de aparecer no Word
+        for shd_r in list(rpr.xpath('./*[local-name()="shd"]')):
+            rpr.remove(shd_r)
         rpr.highlight_val = WD_COLOR_INDEX.YELLOW
         aplicados += 1
     return aplicados
 
 
+def _normalizar_empresa_indice(nome):
+    """Expande abreviações comuns para casar empresa do corpo com a entrada do índice EMPRESAS"""
+    n = chave_alfabetica(nome)
+    substs = (
+        (r'\bIND\b', 'INDUSTRIA'),
+        (r'\bCOM\b', 'COMERCIO'),
+        (r'\bIMP\b', 'IMPORTACAO'),
+        (r'\bEXP\b', 'EXPORTACAO'),
+        (r'\bFAB\b', 'FABRICA'),
+        (r'\bDIST\b', 'DISTRIBUICAO'),
+    )
+    for pat, rep in substs:
+        n = re.sub(pat, rep, n)
+    return re.sub(r'\s+', ' ', n).strip()
+
+
 def destacar_empresa_no_indice(doc, bookmarks_empresa, nome_empresa):
-    """Destaca em amarelo a entrada da empresa dentro do índice EMPRESAS (TOC)"""
+    """Destaca em amarelo a entrada da empresa dentro do índice EMPRESAS (TOC) com busca reforçada"""
     children, toc_i, toc_f = localizar_limites_toc(doc.element.body)
     if toc_i is None or toc_f is None:
         return 0
@@ -584,6 +840,7 @@ def destacar_empresa_no_indice(doc, bookmarks_empresa, nome_empresa):
     anchors_alvo = set(bookmarks_empresa or [])
     p_alvo = None
 
+    # 1. Busca exata pelo bookmark _Toc
     for p_el in toc_paragrafos:
         hlinks = p_el.xpath('.//*[local-name()="hyperlink"]')
         anchors_p = {h.get(qn('w:anchor')) for h in hlinks if h.get(qn('w:anchor'))}
@@ -591,17 +848,43 @@ def destacar_empresa_no_indice(doc, bookmarks_empresa, nome_empresa):
             p_alvo = p_el
             break
 
+    # 2. Fallback por nome normalizado (exato, substring ou similaridade >= 82%)
     if p_alvo is None and nome_empresa:
-        nome_norm = chave_alfabetica(nome_empresa)
+        nome_norm = _normalizar_empresa_indice(nome_empresa)
+        melhor_sim = 0.0
+        melhor_p = None
         for p_el in toc_paragrafos:
-            txt_p = chave_alfabetica("".join(t.text or "" for t in p_el.xpath('.//*[local-name()="t"]')))
-            if nome_norm and (nome_norm == txt_p or nome_norm in txt_p or txt_p in nome_norm):
+            txt_p = _normalizar_empresa_indice("".join(t.text or "" for t in p_el.xpath('.//*[local-name()="t"]')))
+            if not txt_p:
+                continue
+            if nome_norm == txt_p or nome_norm in txt_p or txt_p in nome_norm:
                 p_alvo = p_el
                 break
+            sim = SequenceMatcher(None, nome_norm, txt_p).ratio()
+            if sim > melhor_sim:
+                melhor_sim = sim
+                melhor_p = p_el
+        if p_alvo is None and melhor_sim >= 0.82:
+            p_alvo = melhor_p
 
     if p_alvo is not None:
         return aplicar_highlight_amarelo_no_elemento(p_alvo)
     return 0
+
+
+def _elementos_destaque_linha_atualizada(row):
+    """
+    Retorna os elementos XML a destacar em amarelo para uma linha de produto ATUALIZADA:
+    - 1º parágrafo da coluna MARCAS (preservando eventuais textos extras de recurso/decisão abaixo)
+    - Células restantes da linha (TAMANHO e Nº PROCESSO)
+    """
+    els = []
+    if not row.cells:
+        return els
+    els.append(row.cells[0].paragraphs[0]._p)
+    for cell in row.cells[1:]:
+        els.append(cell._tc)
+    return els
 
 
 def remover_marcacoes_amarelas_xml(doc):
@@ -1692,6 +1975,36 @@ def auditar_e_corrigir_base_word(doc, tipo_lista):
     if qtd_num_tbl > 0:
         houve_correcao = True
         print(f"  [✔] Numeração independente de tabelas corrigida (produtos reiniciando em '1.'): {qtd_num_tbl} tabela(s).")
+
+    # Auditoria assistida de palavras coladas já existentes no .docx base (ex.: 'secundáriascaixacom5...')
+    textos_colados = []
+    for b in blocos_finais:
+        for row in b["tabela"].rows[1:]:
+            if not row.cells:
+                continue
+            p0 = row.cells[0].paragraphs[0]
+            txt_orig = p0.text.strip()
+            txt_corr = corrigir_palavras_coladas_marca(txt_orig)
+            if txt_corr != txt_orig:
+                textos_colados.append((b, row, p0, txt_orig, txt_corr))
+
+    if textos_colados:
+        print(f"\n  [!] AUDITORIA DE ESPAÇAMENTO — {len(textos_colados)} produto(s) com palavras coladas no .docx base ({tipo_lista}):")
+        for b, row, p0, orig, corr in textos_colados:
+            print(f"      • {b['empresa']}:")
+            print(f"        Antes:  {orig}")
+            print(f"        Depois: {corr}")
+        resp_esp = input("  [?] Deseja corrigir automaticamente o espaçamento desses produto(s) no Word e no PDF agora? (S/N): ").strip().upper()
+        if resp_esp in ("S", "SIM"):
+            for b, row, p0, orig, corr in textos_colados:
+                _set_paragrafo_texto_preservando_estilo(p0, corr)
+                elementos_destaque.extend(_elementos_destaque_linha_atualizada(row))
+                empresas_destaque_indice.append((tuple(b["bookmarks"]), b["empresa"]))
+            houve_correcao = True
+            print(f"  [✔] {len(textos_colados)} texto(s) com palavras coladas corrigido(s) com sucesso.")
+        else:
+            print("  [i] Espaçamento mantido como está.")
+
     mapa_blocos_cnpj = {}
     mapa_blocos_tbl = {}
     for b in blocos_finais:
@@ -1794,13 +2107,222 @@ def localizar_linha_para_retificacao(doc, mapa_blocos_cnpj, mapa_blocos_tbl, ret
     return None, None
 
 
+def _parse_data_dou_ord(data_str):
+    """Converte DD/MM/AAAA em objeto date para ordenar publicações da mais antiga para a mais recente"""
+    try:
+        return datetime.strptime(str(data_str or ""), "%d/%m/%Y").date()
+    except Exception:
+        return datetime.min.date()
+
+
+def verificar_e_atualizar_produtos_existentes_dou(doc, mapa_blocos_cnpj, mapa_blocos_tbl, tipo_lista, itens_dou, modo_atualizacao):
+    """
+    Compara produtos saídos no DOU — usando Processo e Expediente — com os que já constam no Word:
+    - RENOVAÇÃO (6003/6072): só dispara alerta/atualização quando houver mudança real em
+      TAMANHO/MEDIDA/DIÂMETRO ou QUANTIDADE/GRAMATURA (renovações comuns são ignoradas);
+    - REGISTRO já existente (6001/6071): verifica se houve alteração na descrição/medida;
+    - Se o mesmo (Processo + Expediente) aparecer mais de uma vez nos PDFs do DOU com medidas
+      diferentes, usa a publicação mais recente e sinaliza no alerta;
+    - Atualiza para a versão mais nova preservando parágrafos extras (recurso/decisão/caducidade)
+      e aplica marcador AMARELO exclusivo no Word (+ destaque da empresa no índice EMPRESAS).
+    """
+    if not itens_dou:
+        return 0, [], [], [], []
+
+    # Ordena por data do DOU (mais recente por último) e consolida múltiplos registros do mesmo Processo
+    itens_ordenados = sorted(itens_dou, key=lambda x: _parse_data_dou_ord(x.get("data_dou")))
+    conflitos_mesmo_exp = set()
+    por_proc_exp = {}
+    consolidados_por_proc = {}
+
+    for item in itens_ordenados:
+        p_key = limpar_numeros(item.get("processo"))
+        e_key = limpar_numeros(item.get("expediente"))
+        if not p_key:
+            continue
+        if e_key:
+            pe_key = (p_key, e_key)
+            if pe_key in por_proc_exp:
+                prev = por_proc_exp[pe_key]
+                if normalizar_texto_produto_comparacao(prev["marca"]) != normalizar_texto_produto_comparacao(item["marca"]):
+                    conflitos_mesmo_exp.add(p_key)
+            por_proc_exp[pe_key] = item
+        consolidados_por_proc[p_key] = item
+
+    divergencias = []
+    sem_alteracao = 0
+
+    for p_key, item in consolidados_por_proc.items():
+        bloco, row = localizar_linha_para_retificacao(
+            doc,
+            mapa_blocos_cnpj,
+            mapa_blocos_tbl,
+            {"cnpj": item.get("cnpj"), "onde_proc": item.get("processo"), "leia_proc": item.get("processo")}
+        )
+        if row is None:
+            continue
+
+        marca_atual = row.cells[0].paragraphs[0].text.strip()
+        tem_3_cols = len(row.cells) >= 3
+        tam_atual = row.cells[1].text.strip() if tem_3_cols else None
+
+        if tipo_lista == "CHARUTOS":
+            marca_nova, tam_novo_extraido = extrair_tamanho_charuto(item["marca"])
+            tam_novo = tam_novo_extraido if tam_novo_extraido != "-" else (tam_atual if tam_atual else "-")
+        else:
+            marca_nova = re.sub(r'\s+', ' ', item["marca"]).strip()
+            tam_novo = tam_atual
+
+        eh_renovacao = ("6003" in item["assunto"] or "6072" in item["assunto"])
+        precisa_tam = tem_3_cols and normalizar_tamanho_comparacao(tam_atual) != normalizar_tamanho_comparacao(tam_novo)
+
+        if eh_renovacao:
+            # RENOVAÇÃO (6003/6072): só interessa se houve alteração real em MEDIDAS ou QUANTIDADES!
+            sig_atual = extrair_assinatura_medidas_quantidades(marca_atual)
+            sig_nova = extrair_assinatura_medidas_quantidades(marca_nova)
+            precisa_marca = (sig_atual != sig_nova)
+        else:
+            # REGISTRO (6001/6071): verifica qualquer alteração na descrição/embalagem
+            precisa_marca = normalizar_texto_produto_comparacao(marca_atual) != normalizar_texto_produto_comparacao(marca_nova)
+
+        if not (precisa_marca or precisa_tam):
+            sem_alteracao += 1
+            continue
+
+        # Verifica se o expediente do DOU também coincide com algum 'exp. nº ...' já citado na célula do Word
+        exp_dou_limpo = limpar_numeros(item.get("expediente"))
+        exp_word_match = False
+        if exp_dou_limpo and len(row.cells[0].paragraphs) > 1:
+            txt_extra_cel = " ".join(p.text for p in row.cells[0].paragraphs[1:])
+            exps_word = [limpar_numeros(m) for m in re.findall(r'exp\.?\s*n[º°o]?\s*([\d./-]+)', txt_extra_cel, re.IGNORECASE)]
+            exp_word_match = exp_dou_limpo in exps_word
+
+        tipo_origem = "RENOVAÇÃO" if eh_renovacao else "REGISTRO"
+        divergencias.append({
+            "item": item,
+            "tipo_origem": tipo_origem,
+            "bloco": bloco,
+            "row": row,
+            "marca_atual": marca_atual,
+            "marca_nova": marca_nova,
+            "tam_atual": tam_atual,
+            "tam_novo": tam_novo,
+            "precisa_marca": precisa_marca,
+            "precisa_tam": precisa_tam,
+            "mesmo_proc_exp_dou": (p_key in conflitos_mesmo_exp),
+            "exp_word_match": exp_word_match,
+        })
+
+    if sem_alteracao > 0 and not divergencias:
+        print(f"  [✔] Conferência silenciosa ({tipo_lista}): {sem_alteracao} produto(s) sem alteração de medidas/quantidades (renovações comuns ignoradas).")
+        return 0, [], [], [], []
+
+    if not divergencias:
+        return 0, [], [], [], []
+
+    print(f"\n  [~] ALTERAÇÕES DE MEDIDAS/QUANTIDADES DETECTADAS NO DOU ({tipo_lista} — {len(divergencias)} produto(s)):")
+    if sem_alteracao > 0:
+        print(f"      (Outros {sem_alteracao} produto(s) conferidos sem alteração de medidas/quantidades.)")
+
+    for idx, div in enumerate(divergencias, start=1):
+        it = div["item"]
+        campos = " + ".join(c for c, f in (("MEDIDA/EMBALAGEM", div["precisa_marca"]), ("TAMANHO/DIÂMETRO", div["precisa_tam"])) if f)
+        tags_extra = []
+        if div["mesmo_proc_exp_dou"]:
+            tags_extra.append("MESMO PROC+EXP COM MEDIDA ALTERADA NO DOU")
+        if div["exp_word_match"]:
+            tags_extra.append("EXPEDIENTE COINCIDE COM RECURSO NO WORD")
+        extra_str = f" | {' | '.join(tags_extra)}" if tags_extra else ""
+        exp_str = f" | Exp: {it.get('expediente', '-')}" if it.get("expediente") and it.get("expediente") != "-" else ""
+        print(f"      {idx}. [{div['tipo_origem']} | {campos}{extra_str}] {it['empresa']} | Proc: {it['processo']}{exp_str}")
+        if div["precisa_marca"]:
+            print(f"         Word atual: {div['marca_atual']}")
+            print(f"         DOU novo:   {div['marca_nova']}")
+        if div["precisa_tam"]:
+            print(f"         Tamanho:    {div['tam_atual']}  --->  {div['tam_novo']}")
+
+    modo = modo_atualizacao
+    if modo == "PERGUNTAR":
+        resp = input(
+            f"  [?] Deseja atualizar esse(s) {len(divergencias)} produto(s) para a versão mais nova do DOU no Word e PDF?\n"
+            f"      Digite T (aplicar todas), S (confirmar uma por uma) ou N (manter como está): "
+        ).strip().upper()
+        if resp in ("T", "TODAS"):
+            modo = "T"
+        elif resp in ("S", "SIM"):
+            modo = "S"
+        else:
+            modo = "N"
+
+    if modo not in ("S", "T"):
+        print("  [i] Alterações de medidas/quantidades mantidas apenas como aviso.")
+        return 0, [], [], [], [
+            f"[{tipo_lista}] Conferir alteração de {d['tipo_origem']} ({d['item']['empresa']} | Proc: {d['item']['processo']} | Exp: {d['item'].get('expediente', '-')})"
+            for d in divergencias
+        ]
+
+    aplicadas = 0
+    els_destaque = []
+    emps_destaque = []
+    procs_pdf = []
+    alertas = []
+
+    for div in divergencias:
+        it = div["item"]
+        row = div["row"]
+        bloco = div["bloco"]
+        exp_str = f" | Exp: {it.get('expediente', '-')}" if it.get("expediente") and it.get("expediente") != "-" else ""
+
+        confirmar = True
+        if modo == "S":
+            print(f"\n  [~] PRODUTO ALTERADO ({div['tipo_origem']} — {it['empresa']} | Proc: {it['processo']}{exp_str}):")
+            if div["precisa_marca"]:
+                print(f"      Word atual: {div['marca_atual']}")
+                print(f"      DOU novo:   {div['marca_nova']}")
+            if div["precisa_tam"]:
+                print(f"      Tamanho:    {div['tam_atual']}  --->  {div['tam_novo']}")
+            r_one = input("  [?] Atualizar este produto no Word (com marcador amarelo) e no PDF? (S/N): ").strip().upper()
+            confirmar = r_one in ("S", "SIM")
+
+        if not confirmar:
+            alertas.append(f"[{tipo_lista}] Alteração de {div['tipo_origem']} pulada: {it['empresa']} | Proc: {it['processo']}{exp_str}")
+            continue
+
+        # Atualiza preservando parágrafos extras (recurso administrativo, decisão judicial, caducidade)
+        if div["precisa_marca"]:
+            _set_paragrafo_texto_preservando_estilo(row.cells[0].paragraphs[0], div["marca_nova"])
+        if div["precisa_tam"]:
+            _set_paragrafo_texto_preservando_estilo(row.cells[1].paragraphs[0], div["tam_novo"])
+
+        if div["tipo_origem"] == "RENOVAÇÃO" and len(row.cells[0].paragraphs) > 1:
+            txt_extra = " ".join(p.text for p in row.cells[0].paragraphs[1:]).lower()
+            if "recurso administrativo" in txt_extra:
+                alertas.append(
+                    f"[{tipo_lista}] Renovação deferida ({it['empresa']} | Proc: {it['processo']}{exp_str}): produto possui nota de recurso "
+                    f"administrativo no Word — conferir se a nota de recurso já deve ser removida."
+                )
+
+        aplicadas += 1
+        els_destaque.extend(_elementos_destaque_linha_atualizada(row))
+        procs_pdf.append(it["processo"])
+        if bloco:
+            emps_destaque.append((tuple(bloco["bookmarks"]), bloco["empresa"]))
+        campos_txt = ", ".join(
+            c for c, flag in (("Medida/Embalagem", div["precisa_marca"]), ("Tamanho", div["precisa_tam"])) if flag
+        )
+        print(f"  [~] Atualizado via {div['tipo_origem']} ({campos_txt}{exp_str}): {div['marca_nova'][:55]}... [{it['empresa']}]")
+
+    return aplicadas, els_destaque, emps_destaque, procs_pdf, alertas
+
+
 def aplicar_retificacoes_assistido(doc, mapa_blocos_cnpj, mapa_blocos_tbl, tipo_lista, retificacoes, modo_retificacao):
     """
-    Aplica retificações (Onde se lê -> Leia-se) diretamente no Word de forma cirúrgica:
-    - Atualiza apenas os campos que realmente mudaram entre Onde se lê e Leia-se (Marca/Embalagem,
-      Tamanho do charuto e/ou Nº Processo).
+    Aplica retificações (Onde se lê -> Leia-se) diretamente no Word de forma cirúrgica e sensível:
+    - Detecta QUALQUER alteração (mesmo 1cm/1mm em medidas/diâmetro, peso, embalagem ou nº processo)
+      e atualiza sempre para a versão mais nova ('Leia-se');
     - Preserva 100% dos parágrafos adicionais da célula (recursos administrativos, decisões judiciais
-      e avisos de caducidade).
+      e avisos de caducidade);
+    - Marca a linha atualizada em AMARELO no Word e destaca a empresa no índice EMPRESAS.
     - Retorna: (qtd_aplicadas, elementos_destaque, empresas_destaque, alertas_manuais)
     """
     if not retificacoes or modo_retificacao not in ("S", "T"):
@@ -1822,10 +2344,16 @@ def aplicar_retificacoes_assistido(doc, mapa_blocos_cnpj, mapa_blocos_tbl, tipo_
             alertas.append(msg)
             continue
 
-        # Determina o que de fato mudou na retificação do DOU
+        # Determina o que mudou no DOU (sensível a qualquer mudança, inclusive 1cm/1mm)
         norm_onde_m = re.sub(r'\s+', ' ', ret["onde_marca"]).strip()
         norm_leia_m = re.sub(r'\s+', ' ', ret["leia_marca"]).strip()
-        mudou_marca_dou = (norm_leia_m != "-" and norm_onde_m.upper() != norm_leia_m.upper())
+        mudou_marca_dou = (
+            norm_leia_m != "-"
+            and (
+                norm_onde_m == "-"
+                or normalizar_texto_produto_comparacao(norm_onde_m) != normalizar_texto_produto_comparacao(norm_leia_m)
+            )
+        )
         mudou_proc_dou = (ret["leia_proc"] != "-" and ret["onde_proc"].strip() != ret["leia_proc"].strip())
 
         marca_atual = row.cells[0].paragraphs[0].text.strip()
@@ -1849,8 +2377,8 @@ def aplicar_retificacoes_assistido(doc, mapa_blocos_cnpj, mapa_blocos_tbl, tipo_
         if mudou_proc_dou:
             proc_destino = ret["leia_proc"].strip()
 
-        precisa_marca = re.sub(r'\s+', ' ', marca_atual).strip() != re.sub(r'\s+', ' ', marca_destino).strip()
-        precisa_tam = tem_3_cols and tam_atual != tam_destino
+        precisa_marca = normalizar_texto_produto_comparacao(marca_atual) != normalizar_texto_produto_comparacao(marca_destino)
+        precisa_tam = tem_3_cols and normalizar_tamanho_comparacao(tam_atual) != normalizar_tamanho_comparacao(tam_destino)
         precisa_proc = proc_atual != proc_destino
 
         if not (precisa_marca or precisa_tam or precisa_proc):
@@ -1859,7 +2387,8 @@ def aplicar_retificacoes_assistido(doc, mapa_blocos_cnpj, mapa_blocos_tbl, tipo_
 
         confirmar = True
         if modo_retificacao == "S":
-            print(f"\n  [*] RETIFICAÇÃO ENCONTRADA NO WORD ({ret['empresa']} | Ref.: RE {ret['ref_re'][:45]}...):")
+            exp_ret_str = f" | Exp: {ret['leia_exp']}" if ret.get('leia_exp') and ret['leia_exp'] != '-' else ""
+            print(f"\n  [*] RETIFICAÇÃO ENCONTRADA NO WORD ({ret['empresa']} | Ref.: RE {ret['ref_re'][:45]}...{exp_ret_str}):")
             if precisa_marca:
                 print(f"      Marca atual: {marca_atual}")
                 print(f"      Marca nova:  {marca_destino}")
@@ -1867,7 +2396,7 @@ def aplicar_retificacoes_assistido(doc, mapa_blocos_cnpj, mapa_blocos_tbl, tipo_
                 print(f"      Tamanho:     {tam_atual}  --->  {tam_destino}")
             if precisa_proc:
                 print(f"      Processo:    {proc_atual}  --->  {proc_destino}")
-            resp = input("  [?] Aplicar esta retificação no Word e no PDF agora? (S/N): ").strip().upper()
+            resp = input("  [?] Aplicar esta retificação no Word (com marcador amarelo) e no PDF agora? (S/N): ").strip().upper()
             confirmar = resp in ("S", "SIM")
 
         if not confirmar:
@@ -1884,7 +2413,7 @@ def aplicar_retificacoes_assistido(doc, mapa_blocos_cnpj, mapa_blocos_tbl, tipo_
             _set_paragrafo_texto_preservando_estilo(row.cells[-1].paragraphs[0], proc_destino)
 
         aplicadas += 1
-        els_destaque.append(row._tr)
+        els_destaque.extend(_elementos_destaque_linha_atualizada(row))
         if bloco:
             emps_destaque.append((tuple(bloco["bookmarks"]), bloco["empresa"]))
         campos_txt = ", ".join(
@@ -2270,7 +2799,7 @@ def arquivar_pdfs_processados(arquivos_lidos):
 # 4. ORQUESTRAÇÃO E INTERFACE INTUITIVA NO TERMINAL
 # ==============================================================================
 
-def processar_documento(caminho_docx, tipo_lista, registros, caducidades, cancelamentos, data_hoje, retificacoes=None, modo_retificacao='N'):
+def processar_documento(caminho_docx, tipo_lista, registros, caducidades, cancelamentos, data_hoje, renovacoes=None, retificacoes=None, modo_retificacao='N', modo_atualizacao='N'):
     nome_exibicao = "RELAÇÃO DE CIGARROS" if tipo_lista == "CIGARROS" else "RELAÇÃO DE CHARUTOS E DIVERSOS"
     print(f"\n┌────────────────────────────────────────────────────────────────────┐")
     print(f"│ {nome_exibicao:<66} │")
@@ -2307,10 +2836,7 @@ def processar_documento(caminho_docx, tipo_lista, registros, caducidades, cancel
             empresas_novas_pendentes.append(reg)
 
     if ja_existentes_base:
-        print(f"  [i] {len(ja_existentes_base)} registro(s) do DOU JÁ CONSTAVAM no Word base (não serão reinseridos nem marcados de amarelo):")
-        for reg_old in ja_existentes_base:
-            arq_info = f" | PDF: {reg_old.get('arquivo_pdf', '-')}" if reg_old.get('arquivo_pdf') else ""
-            print(f"      [=] {reg_old['marca'][:55]}... [{reg_old['empresa']}] | Proc: {reg_old['processo']}{arq_info}")
+        print(f"  [i] {len(ja_existentes_base)} registro(s) do DOU já constam na tabela — serão conferidos quanto a alterações de medidas/embalagem.")
 
     cads_pendentes = []
     for cad in caducidades:
@@ -2402,9 +2928,25 @@ def processar_documento(caminho_docx, tipo_lista, registros, caducidades, cancel
                 f"[{tipo_lista}] EMPRESA NOVA sem cadastro no Word: {reg['empresa']} (CNPJ: {cnpj_fmt}) | Marca: {reg['marca']} | Proc: {reg['processo']}"
             )
 
-    # Aplicação assistida de RETIFICAÇÕES (Onde se lê -> Leia-se)
+    # Conferência e atualização de produtos JÁ EXISTENTES (Registros repetidos + Renovações 6003/6072)
+    itens_para_conferencia = ja_existentes_base + (renovacoes or [])
+    (
+        qtd_atualizacoes_aplicadas,
+        els_atualiz,
+        emps_atualiz,
+        procs_atualiz,
+        alertas_atualiz
+    ) = verificar_e_atualizar_produtos_existentes_dou(
+        doc, mapa_blocos_cnpj, mapa_blocos_tbl, tipo_lista, itens_para_conferencia, modo_atualizacao
+    )
+    acoes_manuais.extend(alertas_atualiz)
+    elementos_destaque.extend(els_atualiz)
+    empresas_destaque_indice.extend(emps_atualiz)
+    processos_esperados_pdf.extend(procs_atualiz)
+
+    # Aplicação assistida de RETIFICAÇÕES (Onde se lê -> Leia-se) — roda DEPOIS para sempre prevalecer!
     qtd_retifs_aplicadas, els_retif, emps_retif, alertas_retif = aplicar_retificacoes_assistido(
-                doc, mapa_blocos_cnpj, mapa_blocos_tbl, tipo_lista, retificacoes or [], modo_retificacao
+        doc, mapa_blocos_cnpj, mapa_blocos_tbl, tipo_lista, retificacoes or [], modo_retificacao
     )
     if qtd_retifs_aplicadas > 0:
         for rt in (retificacoes or []):
@@ -2423,6 +2965,7 @@ def processar_documento(caminho_docx, tipo_lista, registros, caducidades, cancel
         or cancs_pendentes
         or qtd_vencidos_removidos > 0
         or qtd_retifs_aplicadas > 0
+        or qtd_atualizacoes_aplicadas > 0
         or not cabecalho_ok
     )
 
@@ -2456,6 +2999,9 @@ def processar_documento(caminho_docx, tipo_lista, registros, caducidades, cancel
 
     for reg in novos_pendentes:
         cnpj_limpo = limpar_numeros(reg["cnpj"])
+        if cnpj_limpo not in mapa_blocos_cnpj:
+            acoes_manuais.append(f"[{tipo_lista}] Empresa não localizada para registro novo: {reg['empresa']} | Proc: {reg['processo']}")
+            continue
         bloco_emp = mapa_blocos_cnpj[cnpj_limpo]
         tabela = bloco_emp["tabela"]
         if tipo_lista == "CHARUTOS":
@@ -2570,19 +3116,20 @@ def main():
 
     # ETAPA 1: Leitura dos PDFs do DOU
     print("\n[ETAPA 1/5] Lendo resoluções do DOU na pasta 'arquivos_dou/'...")
-    registros, caducidades, cancelamentos, indeferimentos, retificacoes, arquivos_lidos = analisar_pdfs_dou()
+    registros, renovacoes, caducidades, cancelamentos, indeferimentos, retificacoes, arquivos_lidos = analisar_pdfs_dou()
 
     print("\n" + "-" * 72)
     print(" RESUMO DO DOU ENCONTRADO:")
-    print(f"   • Registros Novos (6001/6071):       {len(registros)}")
-    print(f"   • Caducidades (6012 - aviso 30d):    {len(caducidades)}")
-    print(f"   • Cancelamentos Definitivos (6011):  {len(cancelamentos)}")
-    print(f"   • Indeferimentos (sinalização):      {len(indeferimentos)}")
-    print(f"   • Retificações (conferência manual): {len(retificacoes)}")
+    print(f"   • Registros Novos (6001/6071):                   {len(registros)}")
+    print(f"   • Renovações (6003/6072 - só se mudar med./qtd): {len(renovacoes)}")
+    print(f"   • Caducidades (6012 - aviso 30d):                {len(caducidades)}")
+    print(f"   • Cancelamentos Definitivos (6011):              {len(cancelamentos)}")
+    print(f"   • Indeferimentos (sinalização):                  {len(indeferimentos)}")
+    print(f"   • Retificações (Onde se lê -> Leia-se):          {len(retificacoes)}")
     print("-" * 72)
 
     if registros:
-        print("\n  [+] PRODUTOS REGISTRADOS NO DOU:")
+        print("\n  [+] PRODUTOS REGISTRADOS NO DOU (6001/6071):")
         for r in registros:
             print(f"      • [{r['destino']}] {r['marca']} | Empresa: {r['empresa']} | Proc: {r['processo']} | PDF: {r.get('arquivo_pdf', '-')}")
 
@@ -2606,17 +3153,19 @@ def main():
         print("\n  [*] RETIFICAÇÕES DETECTADAS NO DOU:")
         for idx, ret in enumerate(retificacoes, start=1):
             mudancas = []
-            if re.sub(r'\s+', ' ', ret["onde_marca"]).strip().upper() != re.sub(r'\s+', ' ', ret["leia_marca"]).strip().upper():
-                mudancas.append("MARCA/EMBALAGEM")
+            if normalizar_texto_produto_comparacao(ret["onde_marca"]) != normalizar_texto_produto_comparacao(ret["leia_marca"]):
+                mudancas.append("MARCA/MEDIDAS/EMBALAGEM")
             if ret["onde_proc"].strip() != ret["leia_proc"].strip():
                 mudancas.append("Nº PROCESSO")
             tag_mud = " + ".join(mudancas) if mudancas else "REVISAR"
             print(f"      {idx}. [{ret['destino']} | {tag_mud}] {ret['empresa']} (Ref.: RE {ret['ref_re'][:55]}...)")
-            print(f"         Onde se lê: {ret['onde_marca']} | Proc: {ret['onde_proc']}")
-            print(f"         Leia-se:    {ret['leia_marca']} | Proc: {ret['leia_proc']}")
+            exp_o = f" | Exp: {ret['onde_exp']}" if ret.get('onde_exp') and ret['onde_exp'] != '-' else ""
+            exp_l = f" | Exp: {ret['leia_exp']}" if ret.get('leia_exp') and ret['leia_exp'] != '-' else ""
+            print(f"         Onde se lê: {ret['onde_marca']} | Proc: {ret['onde_proc']}{exp_o}")
+            print(f"         Leia-se:    {ret['leia_marca']} | Proc: {ret['leia_proc']}{exp_l}")
 
         print("\n  [?] Deseja aplicar essa(s) retificação(ões) diretamente nos arquivos Word e PDF?")
-        resp_ret = input("      Digite S (confirmar uma por uma), T (aplicar todas automaticamente) ou N (apenas alertar): ").strip().upper()
+        resp_ret = input("      Digite T (aplicar todas automaticamente), S (confirmar uma por uma) ou N (apenas alertar): ").strip().upper()
         if resp_ret in ("S", "SIM"):
             modo_retificacao = "S"
         elif resp_ret in ("T", "TODAS"):
@@ -2626,15 +3175,17 @@ def main():
             print("  [i] Retificações mantidas apenas como alerta (não serão aplicadas automaticamente).")
 
     # ETAPA 2: Atualização dos 2 documentos Word e geração dos PDFs limpos
-    print("\n[ETAPA 2/5] Verificando, auditando, ordenando e atualizando os documentos Word...")
+    print("\n[ETAPA 2/5] Verificando, auditando, comparando alterações e atualizando os documentos Word...")
     pend_cig, man_cig = processar_documento(
         docx_cigarros, "CIGARROS",
         [r for r in registros if r["destino"] == "CIGARROS"],
         [c for c in caducidades if c["destino"] == "CIGARROS"],
         [x for x in cancelamentos if x["destino"] == "CIGARROS"],
         data_hoje,
+        renovacoes=[rv for rv in renovacoes if rv["destino"] == "CIGARROS"],
         retificacoes=[rt for rt in retificacoes if rt["destino"] == "CIGARROS"],
-        modo_retificacao=modo_retificacao
+        modo_retificacao=modo_retificacao,
+        modo_atualizacao="PERGUNTAR"
     )
     pend_cha, man_cha = processar_documento(
         docx_charutos, "CHARUTOS",
@@ -2642,8 +3193,10 @@ def main():
         [c for c in caducidades if c["destino"] == "CHARUTOS"],
         [x for x in cancelamentos if x["destino"] == "CHARUTOS"],
         data_hoje,
+        renovacoes=[rv for rv in renovacoes if rv["destino"] == "CHARUTOS"],
         retificacoes=[rt for rt in retificacoes if rt["destino"] == "CHARUTOS"],
-        modo_retificacao=modo_retificacao
+        modo_retificacao=modo_retificacao,
+        modo_atualizacao="PERGUNTAR"
     )
 
     todos_pendentes = pend_cig + pend_cha
